@@ -124,13 +124,20 @@ pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
         }
     );
     for (idx, item) in report.items.iter().filter(|i| i.enabled).take(15).enumerate() {
-        let mode_suffix = match item.mcp_mode {
-            Some(m) if item.lazy_potential_tokens > 0 => {
-                format!(" ({}, lazy +{} tok)", m.label(), fmt_num(item.lazy_potential_tokens))
+        let mut tags = String::new();
+        if let Some(m) = item.mcp_mode {
+            if item.lazy_potential_tokens > 0 {
+                let _ = write!(tags, " ({}, lazy +{} tok)", m.label(), fmt_num(item.lazy_potential_tokens));
+            } else {
+                let _ = write!(tags, " ({})", m.label());
             }
-            Some(m) => format!(" ({})", m.label()),
-            None => String::new(),
-        };
+        }
+        if item.is_duplicate {
+            tags.push_str(" [DUP]");
+        }
+        if item.is_long_description {
+            let _ = write!(tags, " [LONG-DESC:{}tok]", fmt_num(item.description_tokens));
+        }
         let _ = writeln!(
             out,
             "  {:>2}. [{:<11} {:<6}] {:<24} {:>7} tok{}  {}",
@@ -139,9 +146,59 @@ pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
             item.category.label(lang),
             truncate(&item.name, 24),
             fmt_num(item.estimated_tokens),
-            mode_suffix,
+            tags,
             item.path
         );
+    }
+
+    if !report.duplicate_skills.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if lang == Lang::Ja {
+                "[重複スキル検出]"
+            } else {
+                "[Duplicate Skills Detected]"
+            }
+        );
+        for d in &report.duplicate_skills {
+            let sources: Vec<String> = d
+                .entries
+                .iter()
+                .map(|e| format!("{} ({})", e.group, e.path))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  - [{}] {} (無駄消費 ~{} tok/turn): {}",
+                d.agent.display_name(),
+                d.name,
+                fmt_num(d.wasted_tokens),
+                sources.join(" | ")
+            );
+        }
+    }
+
+    if !report.long_description_skills.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if lang == Lang::Ja {
+                "[長文 description スキル (>120 tok / 1行短縮で約70%削減可能)]"
+            } else {
+                "[Long Skill Descriptions (>120 tok / ~70% savable via 1-line summary)]"
+            }
+        );
+        for s in report.long_description_skills.iter().take(10) {
+            let _ = writeln!(
+                out,
+                "  - [{}] {:<24} desc ~{:>4} tok (save ~{} tok)  {}",
+                s.agent.display_name(),
+                truncate(&s.name, 24),
+                fmt_num(s.description_tokens),
+                fmt_num(s.estimated_savable_tokens),
+                s.path
+            );
+        }
     }
 
     if !report.warnings.is_empty() {

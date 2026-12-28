@@ -103,6 +103,21 @@ pub fn backups_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("backups")
 }
 
+pub fn list_backups(state_dir: &Path) -> Vec<String> {
+    let bdir = backups_dir(state_dir);
+    let Ok(entries) = fs::read_dir(&bdir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names.reverse();
+    names
+}
+
 pub fn init_presets(state_dir: &Path) -> Result<(PathBuf, bool), String> {
     fs::create_dir_all(state_dir).map_err(|e| format!("Failed to create state dir: {e}"))?;
     let path = presets_file_path(state_dir);
@@ -146,7 +161,9 @@ pub fn plan_preset(
     let mcp_config_path = gemini_cfg.join("mcp_config.json");
     let stash_path = mcp_stash_path(state_dir);
 
-    let audit = run_audit(config);
+    let mut audit_cfg = config.clone();
+    audit_cfg.state_dir = Some(state_dir.to_path_buf());
+    let audit = run_audit(&audit_cfg);
 
     // Map per-plugin and per-MCP fixed + lazy costs from current audit
     let mut plugin_costs: HashMap<String, (u64, u64)> = HashMap::new();

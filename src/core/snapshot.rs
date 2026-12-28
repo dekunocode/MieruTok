@@ -1,11 +1,59 @@
 use crate::core::models::{CombinedReport, Snapshot};
 use crate::core::preset::atomic_write;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone)]
+pub struct SnapshotMeta {
+    pub label: String,
+    pub path: PathBuf,
+    pub created_at: DateTime<Utc>,
+    pub fixed_tokens: u64,
+    pub lazy_potential_tokens: u64,
+    pub cache_hit_rate: f64,
+}
+
 pub fn snapshots_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("snapshots")
+}
+
+pub fn list_snapshots(state_dir: &Path) -> Vec<SnapshotMeta> {
+    let dir = snapshots_dir(state_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !ext.eq_ignore_ascii_case("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(snap) = serde_json::from_str::<Snapshot>(&text) else {
+            continue;
+        };
+        list.push(SnapshotMeta {
+            label: snap.label,
+            path,
+            created_at: snap.created_at,
+            fixed_tokens: snap.audit.total_estimated_tokens,
+            lazy_potential_tokens: snap.audit.total_lazy_potential_tokens,
+            cache_hit_rate: snap.profile.cache_hit_rate,
+        });
+    }
+    list.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    list
 }
 
 pub fn save_snapshot(

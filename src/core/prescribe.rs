@@ -110,6 +110,128 @@ pub fn generate_prescriptions(
         });
     }
 
+    // 2.5. Duplicate Skills (registered in multiple sources for the same agent)
+    if !audit.duplicate_skills.is_empty() {
+        let total_wasted: u64 = audit.duplicate_skills.iter().map(|d| d.wasted_tokens).sum();
+        let impact = total_wasted.saturating_mul(observed_turns);
+        let severity = if total_wasted >= 300 || audit.duplicate_skills.len() >= 3 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let sample_names: Vec<String> = audit
+            .duplicate_skills
+            .iter()
+            .take(4)
+            .map(|d| {
+                let sources: Vec<&str> = d.entries.iter().map(|e| e.group.as_str()).collect();
+                format!("{} ({})", d.name, sources.join(" + "))
+            })
+            .collect();
+        let (title, detail, action) = match lang {
+            Lang::Ja => (
+                format!(
+                    "重複スキル検出: {} 件 (無駄消費 -{} tok/ターン見込)",
+                    audit.duplicate_skills.len(),
+                    fmt_num(total_wasted)
+                ),
+                format!(
+                    "同一スキル名が複数ソースに二重登録されています（期間換算 {} tok）。対象: {}",
+                    fmt_num(impact),
+                    sample_names.join(", ")
+                ),
+                "片方のソース（例: config/skills 側または重複プラグイン側）を整理し単一登録にしてください。".to_string(),
+            ),
+            Lang::En => (
+                format!(
+                    "Duplicate skills detected: {} skills (save ~{} tok/turn)",
+                    audit.duplicate_skills.len(),
+                    fmt_num(total_wasted)
+                ),
+                format!(
+                    "Same skill name is registered from multiple sources (~{} tok across observed turns). Targets: {}",
+                    fmt_num(impact),
+                    sample_names.join(", ")
+                ),
+                "Keep a single registration per skill by archiving or disabling duplicate copies.".to_string(),
+            ),
+        };
+        list.push(Prescription {
+            id: "duplicate-skills".to_string(),
+            severity,
+            category: "duplicate_skills".to_string(),
+            title,
+            detail,
+            estimated_impact_tokens: impact,
+            action,
+        });
+    }
+
+    // 2.6. Long Skill frontmatter descriptions (> 120 estimated tokens)
+    if !audit.long_description_skills.is_empty() {
+        let total_desc_tok: u64 = audit
+            .long_description_skills
+            .iter()
+            .map(|s| s.description_tokens)
+            .sum();
+        let total_savable: u64 = audit
+            .long_description_skills
+            .iter()
+            .map(|s| s.estimated_savable_tokens)
+            .sum();
+        let impact = total_savable.saturating_mul(observed_turns);
+        let severity = if total_savable >= 500 || audit.long_description_skills.len() >= 5 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let top_targets: Vec<String> = audit
+            .long_description_skills
+            .iter()
+            .take(4)
+            .map(|s| format!("{} ({} tok: {})", s.name, fmt_num(s.description_tokens), s.path))
+            .collect();
+        let (title, detail, action) = match lang {
+            Lang::Ja => (
+                format!(
+                    "長いスキル description: {} 件 (計 {} tok / 約70%・-{} tok/ターン削減可能)",
+                    audit.long_description_skills.len(),
+                    fmt_num(total_desc_tok),
+                    fmt_num(total_savable)
+                ),
+                format!(
+                    "SKILL.md の frontmatter description が 120 tok 超のスキルがあります（期間換算 {} tok 削減見込）。上位: {}",
+                    fmt_num(impact),
+                    top_targets.join(", ")
+                ),
+                "本文無変更のまま frontmatter の description を 1 行短縮するだけで約 70% 削減可能です。".to_string(),
+            ),
+            Lang::En => (
+                format!(
+                    "Long skill descriptions: {} skills ({} tok total / ~70% or -{} tok/turn savable)",
+                    audit.long_description_skills.len(),
+                    fmt_num(total_desc_tok),
+                    fmt_num(total_savable)
+                ),
+                format!(
+                    "Skills with frontmatter description > 120 tok (~{} tok savable across observed turns). Top: {}",
+                    fmt_num(impact),
+                    top_targets.join(", ")
+                ),
+                "Shorten frontmatter description to 1 concise line without editing the skill body to reduce by ~70%.".to_string(),
+            ),
+        };
+        list.push(Prescription {
+            id: "long-skill-descriptions".to_string(),
+            severity,
+            category: "long_skill_desc".to_string(),
+            title,
+            detail,
+            estimated_impact_tokens: impact,
+            action,
+        });
+    }
+
     // 3. Unused Skills / Plugins (grouped by plugin/source)
     if profile.totals.turns > 0 {
         let mut unused_by_group: BTreeMap<String, (usize, u64)> = BTreeMap::new();

@@ -8,7 +8,13 @@ pub mod redact;
 pub mod snapshot;
 pub mod tokenizer;
 
+use crate::core::audit::run_audit;
+use crate::core::models::{CombinedReport, Lang};
+use crate::core::prescribe::generate_prescriptions;
+use crate::core::profile::run_profile;
+use chrono::Utc;
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// Configuration for scanning local agent configs and session logs.
 #[derive(Debug, Clone)]
@@ -19,6 +25,7 @@ pub struct ScanConfig {
     pub orca_sessions_dir: Option<PathBuf>,
     pub codex_dir: Option<PathBuf>,
     pub claude_dir: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
     pub redact: bool,
     pub days: u32,
 }
@@ -46,6 +53,7 @@ impl ScanConfig {
             orca_sessions_dir,
             codex_dir,
             claude_dir,
+            state_dir: Some(default_state_dir()),
             redact,
             days,
         }
@@ -58,4 +66,21 @@ pub fn default_state_dir() -> PathBuf {
         .map(|h| h.join(".config").join("tokenlens"))
         .or_else(|| dirs::config_dir().map(|c| c.join("tokenlens")))
         .unwrap_or_else(|| PathBuf::from(".tokenlens"))
+}
+
+/// Runs audit + profile + diet prescriptions and bundles them into a CombinedReport.
+pub fn build_combined_report(cfg: &ScanConfig, lang: Lang) -> CombinedReport {
+    let start = Instant::now();
+    let audit = run_audit(cfg);
+    let profile = run_profile(cfg);
+    let prescriptions = generate_prescriptions(&audit, &profile, lang);
+    CombinedReport {
+        generated_at: Utc::now(),
+        days: cfg.days,
+        redacted: cfg.redact,
+        audit,
+        profile,
+        prescriptions,
+        total_elapsed_ms: start.elapsed().as_millis() as u64,
+    }
 }

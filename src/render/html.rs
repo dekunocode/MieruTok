@@ -46,10 +46,20 @@ pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
 
     let mut top_fixed_rows = String::new();
     for item in report.audit.items.iter().filter(|i| i.enabled).take(15) {
-        let mode_badge = match item.mcp_mode {
-            Some(m) => format!(r#" <span class="badge">{}</span>"#, m.label()),
-            None => String::new(),
-        };
+        let mut badges = String::new();
+        if let Some(m) = item.mcp_mode {
+            let _ = write!(badges, r#" <span class="badge">{}</span>"#, m.label());
+        }
+        if item.is_duplicate {
+            badges.push_str(r#" <span class="pill sev-high">DUP</span>"#);
+        }
+        if item.is_long_description {
+            let _ = write!(
+                badges,
+                r#" <span class="pill sev-med">DESC {}t</span>"#,
+                fmt_num(item.description_tokens)
+            );
+        }
         let lazy_col = if item.lazy_potential_tokens > 0 {
             format!("+{}", fmt_num(item.lazy_potential_tokens))
         } else {
@@ -60,7 +70,7 @@ pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
             "<tr><td>{}</td><td>{}{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"mono\">{}</td></tr>",
             esc(item.agent.display_name()),
             esc(item.category.label(lang)),
-            mode_badge,
+            badges,
             esc(&item.name),
             fmt_num(item.chars),
             fmt_num(item.estimated_tokens),

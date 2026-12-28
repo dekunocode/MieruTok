@@ -160,6 +160,7 @@ fn full_mock_audit_profile_cache_expiry_and_malformed_jsonl() {
         orca_sessions_dir: Some(orca_dir),
         codex_dir: Some(codex_dir),
         claude_dir: Some(claude_dir),
+        state_dir: None,
         redact: true,
         days: 14,
     };
@@ -292,6 +293,7 @@ fn mcp_eager_vs_lazy_classification_and_stale_exclusion() {
         orca_sessions_dir: None,
         codex_dir: None,
         claude_dir: None,
+        state_dir: None,
         redact: true,
         days: 14,
     };
@@ -384,6 +386,7 @@ fn preset_dry_run_apply_and_restore_roundtrip_exact_match() {
         orca_sessions_dir: None,
         codex_dir: None,
         claude_dir: None,
+        state_dir: None,
         redact: true,
         days: 14,
     };
@@ -463,6 +466,7 @@ fn snapshot_and_compare_diff_report() {
         orca_sessions_dir: None,
         codex_dir: None,
         claude_dir: None,
+        state_dir: Some(state_dir.clone()),
         redact: true,
         days: 14,
     };
@@ -507,4 +511,206 @@ fn snapshot_and_compare_diff_report() {
     let diff_html = html::render_compare_html(&cmp, Lang::Ja);
     assert!(diff_html.contains("<!DOCTYPE html>"));
     assert!(!diff_html.contains("http://") && !diff_html.contains("https://"));
+}
+
+#[test]
+fn stashed_mcp_excluded_from_orca_cache_and_dry_run_matches_post_apply() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let orca_dir = root.join("orca").join("agy-sessions");
+    let state_dir = root.join("state");
+
+    write_text(
+        &gemini_dir.join("config/config.json"),
+        r#"{"plugins":{"local-fast-ops":{"enabled":true},"no-custom-agents-guard":{"enabled":true},"quota-saver":{"enabled":true},"gemini-api":{"enabled":true},"gdrive":{"enabled":true}}}"#,
+    );
+    write_text(
+        &gemini_dir.join("config/mcp_config.json"),
+        r#"{
+  "mcpServers": {
+    "fastsh": {
+      "command": "fastsh",
+      "args": ["mcp"],
+      "tools": { "run": { "eager": true } }
+    },
+    "chrome-profile": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"],
+      "eager": true
+    }
+  }
+}"#,
+    );
+    // Plugin-declared MCP using Antigravity's mcp_config.json
+    write_text(
+        &gemini_dir.join("config/plugins/gemini-api/mcp_config.json"),
+        r#"{"mcpServers":{"gemini-api-docs":{"command":"uvx","args":["gemini-docs"]}}}"#,
+    );
+
+    // Orca latest session cache contains fastsh, chrome-profile, and plugin MCP
+    let session_mcp = orca_dir.join("sess-latest").join("mcp");
+    write_text(
+        &session_mcp.join("fastsh/run.json"),
+        &format!(r#"{{"name":"run","desc":"{}"}}"#, "f".repeat(800)),
+    );
+    write_text(
+        &session_mcp.join("chrome-profile/click.json"),
+        &format!(r#"{{"name":"click","desc":"{}"}}"#, "c".repeat(2400)),
+    );
+    write_text(
+        &session_mcp.join("gemini-api_gemini-api-docs/search.json"),
+        &format!(r#"{{"name":"search","desc":"{}"}}"#, "g".repeat(1200)),
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: Some(orca_dir),
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: Some(state_dir.clone()),
+        redact: true,
+        days: 14,
+    };
+
+    // Before apply: chrome-profile is enabled
+    let before_audit = run_audit(&cfg);
+    assert!(
+        before_audit
+            .items
+            .iter()
+            .any(|i| i.name == "chrome-profile" && i.enabled)
+    );
+    assert!(
+        before_audit
+            .items
+            .iter()
+            .any(|i| i.name == "gemini-api_gemini-api-docs" && i.enabled)
+    );
+
+    // Dry-run dev preset (stashes chrome-profile while Orca session cache still exists on disk)
+    let dry = apply_preset(&cfg, &state_dir, "dev", true).unwrap();
+    let projected_after = dry.plan.projected_fixed_tokens;
+    assert!(dry.plan.estimated_fixed_delta < 0);
+
+    // Real apply dev preset
+    let applied = apply_preset(&cfg, &state_dir, "dev", false).unwrap();
+    assert_eq!(applied.applied_changes, 1);
+
+    // Post-apply audit MUST exclude stashed chrome-profile even though agy-sessions/*/mcp/chrome-profile remains!
+    let after_audit = run_audit(&cfg);
+    let chrome_after = after_audit
+        .items
+        .iter()
+        .find(|i| i.name == "chrome-profile")
+        .unwrap();
+    assert!(
+        !chrome_after.enabled,
+        "stashed chrome-profile must be excluded from active items even when Orca session cache remains"
+    );
+    assert!(
+        after_audit
+            .items
+            .iter()
+            .any(|i| i.name == "gemini-api_gemini-api-docs" && i.enabled),
+        "enabled plugin MCP declared in mcp_config.json must remain active"
+    );
+    assert_eq!(
+        after_audit.total_estimated_tokens, projected_after,
+        "dry-run projected fixed tokens must match post-apply audit 100%"
+    );
+}
+
+#[test]
+fn duplicate_skill_and_long_description_detection_and_prescriptions() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let agents_dir = root.join(".agents");
+
+    write_text(
+        &gemini_dir.join("config/config.json"),
+        r#"{"plugins":{"dup-plug":{"enabled":true}}}"#,
+    );
+    // Duplicate skill registered in BOTH config/skills and plugins/dup-plug/skills
+    write_text(
+        &gemini_dir.join("config/skills/shared-tool/SKILL.md"),
+        "---\nname: shared-tool\ndescription: Short description for shared tool.\n---\n# Body\n",
+    );
+    write_text(
+        &gemini_dir.join("config/plugins/dup-plug/skills/shared-tool/SKILL.md"),
+        "---\nname: shared-tool\ndescription: Duplicate copy registered inside plugin.\n---\n# Body\n",
+    );
+
+    // Long multiline YAML description (> 120 estimated tokens -> ~600+ ASCII chars)
+    let long_desc = "Detailed guidance for complex workflows and troubleshooting scenarios. ".repeat(10);
+    write_text(
+        &agents_dir.join("skills/verbose-skill/SKILL.md"),
+        &format!(
+            "---\nname: verbose-skill\ndescription: >-\n  {long_desc}\n---\n# Body\nActual instructions\n"
+        ),
+    );
+
+    // Short description right below threshold (<= 120 tokens) must NOT trigger warning
+    write_text(
+        &agents_dir.join("skills/concise-skill/SKILL.md"),
+        "---\nname: concise-skill\ndescription: Concise 1-line summary well below threshold.\n---\n# Body\n",
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: Some(agents_dir),
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: None,
+        redact: true,
+        days: 14,
+    };
+
+    let audit = run_audit(&cfg);
+    assert_eq!(audit.duplicate_skills.len(), 1);
+    assert_eq!(audit.duplicate_skills[0].name, "shared-tool");
+    assert_eq!(audit.duplicate_skills[0].entries.len(), 2);
+    assert!(audit.duplicate_skills[0].wasted_tokens > 0);
+    assert_eq!(
+        audit
+            .items
+            .iter()
+            .filter(|i| i.name == "shared-tool" && i.is_duplicate)
+            .count(),
+        2
+    );
+
+    assert_eq!(audit.long_description_skills.len(), 1);
+    assert_eq!(audit.long_description_skills[0].name, "verbose-skill");
+    assert!(audit.long_description_skills[0].description_tokens > 120);
+    assert!(audit.long_description_skills[0].estimated_savable_tokens > 80);
+    assert!(
+        !audit
+            .items
+            .iter()
+            .find(|i| i.name == "concise-skill")
+            .unwrap()
+            .is_long_description
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap();
+    let profile = run_profile_at(&cfg, now);
+    let rxs_ja = generate_prescriptions(&audit, &profile, Lang::Ja);
+    assert!(rxs_ja.iter().any(|p| p.category == "duplicate_skills"));
+    let long_rx = rxs_ja
+        .iter()
+        .find(|p| p.category == "long_skill_desc")
+        .expect("long_skill_desc prescription expected");
+    assert!(long_rx.action.contains("70%"));
+
+    let term = terminal::render_audit(&audit, Lang::Ja);
+    assert!(term.contains("[重複スキル検出]"));
+    assert!(term.contains("[長文 description スキル"));
+    assert!(term.contains("[DUP]"));
+    assert!(term.contains("[LONG-DESC:"));
 }

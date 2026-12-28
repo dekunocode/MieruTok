@@ -1,15 +1,27 @@
 [package]
 name = "tokenlens"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
-description = "Local-only token & fixed-cost diagnostic CLI for AI coding agents (Antigravity, Codex, Claude Code)"
+description = "Local-only token & fixed-cost diagnostic CLI and GPUI desktop app for AI coding agents (Antigravity, Codex, Claude Code)"
 license = "MIT"
 readme = "README.md"
-keywords = ["cli", "llm", "tokens", "ai-agent", "diagnostics"]
+keywords = ["cli", "gui", "llm", "tokens", "ai-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
+[[bin]]
+name = "tokenlens"
+path = "src/main.rs"
+
+[[bin]]
+name = "tokenlens-gui"
+path = "src/gui_main.rs"
+
 [dependencies]
+async-channel = "2.5"
 clap = { version = "4.5", features = ["derive"] }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 walkdir = "2.5"
@@ -17,10 +29,13 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "6.0"
 toml = "0.8"
 
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"
+
 [dev-dependencies]
 tempfile = "3.15"
 
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
-strip = true
+strip = "symbols"

@@ -1,6 +1,8 @@
 use crate::core::models::{
-    AgentKind, AuditReport, CostCategory, FixedCostItem, GroupCostSummary, McpLoadMode,
+    AgentKind, AuditReport, CostCategory, DuplicateSkillEntry, DuplicateSkillGroup, FixedCostItem,
+    GroupCostSummary, LongDescriptionSkill, McpLoadMode,
 };
+use crate::core::preset::mcp_stash_path;
 use crate::core::redact::{redact_path, redact_text};
 use crate::core::tokenizer::estimate_chars_and_tokens;
 use crate::core::ScanConfig;
@@ -9,6 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+/// Threshold (estimated tokens) above which a skill's frontmatter description triggers a warning.
+pub const LONG_SKILL_DESC_THRESHOLD_TOKENS: u64 = 120;
 
 #[derive(Debug, Default)]
 struct McpServerConfigInfo {
@@ -29,6 +34,28 @@ pub fn run_audit(config: &ScanConfig) -> AuditReport {
         b.estimated_tokens
             .cmp(&a.estimated_tokens)
             .then_with(|| b.lazy_potential_tokens.cmp(&a.lazy_potential_tokens))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    // Detect duplicate active skills registered from multiple sources for the same agent
+    let duplicate_skills = detect_duplicate_skills(&mut items);
+
+    // Collect active skills whose frontmatter description exceeds the token threshold
+    let mut long_description_skills: Vec<LongDescriptionSkill> = items
+        .iter()
+        .filter(|i| i.enabled && i.category == CostCategory::Skill && i.is_long_description)
+        .map(|i| LongDescriptionSkill {
+            agent: i.agent,
+            name: i.name.clone(),
+            group: i.group.clone(),
+            path: i.path.clone(),
+            description_tokens: i.description_tokens,
+            estimated_savable_tokens: (i.description_tokens as f64 * 0.70).round() as u64,
+        })
+        .collect();
+    long_description_skills.sort_by(|a, b| {
+        b.description_tokens
+            .cmp(&a.description_tokens)
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -118,8 +145,60 @@ pub fn run_audit(config: &ScanConfig) -> AuditReport {
         by_category: to_sorted_vec(cat_map),
         by_plugin: to_sorted_vec(plugin_map),
         items,
+        duplicate_skills,
+        long_description_skills,
         warnings,
     }
+}
+
+fn detect_duplicate_skills(items: &mut [FixedCostItem]) -> Vec<DuplicateSkillGroup> {
+    let mut by_key: BTreeMap<(AgentKind, String), Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if item.enabled && item.category == CostCategory::Skill {
+            let norm_name = item.name.trim().to_ascii_lowercase();
+            if !norm_name.is_empty() {
+                by_key.entry((item.agent, norm_name)).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    for ((agent, _), indices) in by_key {
+        let distinct_paths: HashSet<&str> =
+            indices.iter().map(|&i| items[i].path.as_str()).collect();
+        if distinct_paths.len() < 2 {
+            continue;
+        }
+        let display_name = items[indices[0]].name.clone();
+        let mut total_tokens = 0u64;
+        let mut min_tokens = u64::MAX;
+        let mut entries = Vec::with_capacity(indices.len());
+        for &idx in &indices {
+            items[idx].is_duplicate = true;
+            let tok = items[idx].estimated_tokens;
+            total_tokens = total_tokens.saturating_add(tok);
+            min_tokens = min_tokens.min(tok);
+            entries.push(DuplicateSkillEntry {
+                group: items[idx].group.clone(),
+                path: items[idx].path.clone(),
+                estimated_tokens: tok,
+            });
+        }
+        let wasted_tokens = total_tokens.saturating_sub(min_tokens);
+        groups.push(DuplicateSkillGroup {
+            agent,
+            name: display_name,
+            total_tokens,
+            wasted_tokens,
+            entries,
+        });
+    }
+    groups.sort_by(|a, b| {
+        b.wasted_tokens
+            .cmp(&a.wasted_tokens)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    groups
 }
 
 fn scan_antigravity(
@@ -149,6 +228,7 @@ fn scan_antigravity(
         let cfg_dir = gemini_dir.join("config");
         let plugin_enabled_map = parse_antigravity_plugin_states(&cfg_dir.join("config.json"));
         let mut plugin_mcp_servers: HashMap<String, String> = HashMap::new();
+        let mut disabled_plugin_mcp_servers: HashMap<String, String> = HashMap::new();
 
         if cfg_dir.is_dir() {
             scan_rules_dir(
@@ -188,6 +268,12 @@ fn scan_antigravity(
 
                     if enabled {
                         collect_plugin_mcp_servers(&plugin_name, &ppath, &mut plugin_mcp_servers);
+                    } else {
+                        collect_plugin_mcp_servers(
+                            &plugin_name,
+                            &ppath,
+                            &mut disabled_plugin_mcp_servers,
+                        );
                     }
 
                     scan_rules_dir(
@@ -218,22 +304,27 @@ fn scan_antigravity(
         let mcp_cfg_path = cfg_dir.join("mcp_config.json");
         let mcp_cfg_map = parse_antigravity_mcp_config(&mcp_cfg_path);
 
-        // Determine active session MCP directory (Orca latest session has only currently-loaded MCPs)
+        // Parse TokenLens mcp-stash.json so stashed MCP servers are excluded even if Orca session cache lingers
+        let stashed_mcp_servers = config
+            .state_dir
+            .as_deref()
+            .map(|sd| parse_stashed_mcp_servers(&mcp_stash_path(sd)))
+            .unwrap_or_default();
+
+        // Latest Orca session mcp/ provides materialized tool schemas (not authoritative for enabledness)
         let latest_orca_mcp = config
             .orca_sessions_dir
             .as_deref()
             .and_then(find_latest_orca_mcp_dir);
-        let latest_orca_servers = latest_orca_mcp
-            .as_deref()
-            .map(list_subdir_names)
-            .unwrap_or_default();
 
         let mut seen_mcp = HashSet::new();
         let agy_mcp = gemini_dir.join("antigravity").join("mcp");
 
-        // Prefer latest Orca session mcp/ first (exact live set), then ~/.gemini/antigravity/mcp/
-        let has_authoritative_config =
-            !mcp_cfg_map.is_empty() || !latest_orca_servers.is_empty() || !plugin_mcp_servers.is_empty();
+        // Authoritative sources for active MCP servers are mcp_config.json, enabled plugins, and mcp-stash.json
+        let has_authoritative_config = mcp_cfg_path.is_file()
+            || !plugin_mcp_servers.is_empty()
+            || !disabled_plugin_mcp_servers.is_empty()
+            || !stashed_mcp_servers.is_empty();
 
         if let Some(orca_mcp_dir) = &latest_orca_mcp {
             scan_antigravity_mcp_dir(
@@ -241,7 +332,8 @@ fn scan_antigravity(
                 &mcp_cfg_map,
                 &plugin_enabled_map,
                 &plugin_mcp_servers,
-                &latest_orca_servers,
+                &disabled_plugin_mcp_servers,
+                &stashed_mcp_servers,
                 has_authoritative_config,
                 &mut seen_mcp,
                 home,
@@ -256,7 +348,8 @@ fn scan_antigravity(
                 &mcp_cfg_map,
                 &plugin_enabled_map,
                 &plugin_mcp_servers,
-                &latest_orca_servers,
+                &disabled_plugin_mcp_servers,
+                &stashed_mcp_servers,
                 has_authoritative_config,
                 &mut seen_mcp,
                 home,
@@ -290,6 +383,9 @@ fn scan_antigravity(
                     mcp_mode: Some(mode),
                     lazy_potential_chars: 0,
                     lazy_potential_tokens: 0,
+                    is_duplicate: false,
+                    is_long_description: false,
+                    description_tokens: 0,
                 });
             }
         }
@@ -316,7 +412,7 @@ fn collect_plugin_mcp_servers(
     plugin_dir: &Path,
     out: &mut HashMap<String, String>,
 ) {
-    for fname in ["mcp.json", ".mcp.json"] {
+    for fname in ["mcp_config.json", "mcp.json", ".mcp.json"] {
         let p = plugin_dir.join(fname);
         let Ok(content) = fs::read_to_string(&p) else {
             continue;
@@ -331,6 +427,22 @@ fn collect_plugin_mcp_servers(
             }
         }
     }
+}
+
+fn parse_stashed_mcp_servers(path: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return set;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return set;
+    };
+    if let Some(servers) = val.get("mcpServers").and_then(Value::as_object) {
+        for name in servers.keys() {
+            set.insert(name.clone());
+        }
+    }
+    set
 }
 
 fn parse_antigravity_mcp_config(path: &Path) -> HashMap<String, McpServerConfigInfo> {
@@ -370,25 +482,14 @@ fn parse_antigravity_mcp_config(path: &Path) -> HashMap<String, McpServerConfigI
     map
 }
 
-fn list_subdir_names(dir: &Path) -> HashSet<String> {
-    let mut set = HashSet::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if e.path().is_dir() {
-                set.insert(e.file_name().to_string_lossy().to_string());
-            }
-        }
-    }
-    set
-}
-
 #[allow(clippy::too_many_arguments)]
 fn scan_antigravity_mcp_dir(
     mcp_dir: &Path,
     mcp_cfg_map: &HashMap<String, McpServerConfigInfo>,
     plugin_enabled_map: &HashMap<String, bool>,
     plugin_mcp_servers: &HashMap<String, String>,
-    latest_orca_servers: &HashSet<String>,
+    disabled_plugin_mcp_servers: &HashMap<String, String>,
+    stashed_mcp_servers: &HashSet<String>,
     has_authoritative_config: bool,
     seen: &mut HashSet<String>,
     home: Option<&Path>,
@@ -409,19 +510,20 @@ fn scan_antigravity_mcp_dir(
             continue;
         }
 
-        // Determine whether this MCP server is active or a stale cached directory
+        // Determine whether this MCP server is active or a stashed/stale cached directory
         let cfg_info = mcp_cfg_map.get(&server_name);
         let in_mcp_cfg = cfg_info.is_some();
         let in_plugin = plugin_mcp_servers.contains_key(&server_name);
-        let in_live_orca = latest_orca_servers.contains(&server_name);
+        let in_disabled_plugin = disabled_plugin_mcp_servers.contains_key(&server_name);
+        let is_stashed = stashed_mcp_servers.contains(&server_name) && !in_mcp_cfg;
         let explicitly_disabled_plugin = plugin_enabled_map.get(&server_name) == Some(&false);
 
-        let enabled = if explicitly_disabled_plugin {
+        let enabled = if is_stashed || explicitly_disabled_plugin || in_disabled_plugin {
             false
         } else if let Some(info) = cfg_info {
             !info.disabled
         } else if has_authoritative_config {
-            in_plugin || in_live_orca
+            in_plugin
         } else {
             true
         };
@@ -514,6 +616,7 @@ fn scan_antigravity_mcp_dir(
 
         let group = plugin_mcp_servers
             .get(&server_name)
+            .or_else(|| disabled_plugin_mcp_servers.get(&server_name))
             .map(|p| format!("plugin:{p}"))
             .unwrap_or_else(|| "mcp".to_string());
 
@@ -529,6 +632,9 @@ fn scan_antigravity_mcp_dir(
             mcp_mode: Some(mcp_mode),
             lazy_potential_chars: lazy_pot_chars,
             lazy_potential_tokens: lazy_pot_tokens,
+            is_duplicate: false,
+            is_long_description: false,
+            description_tokens: 0,
         });
     }
 }
@@ -791,9 +897,12 @@ fn scan_skills_dir(
 
         match fs::read_to_string(path) {
             Ok(content) => {
-                let (skill_name, injected_text) =
-                    extract_skill_prompt_metadata(&content, &fallback_name);
+                let (skill_name, injected_text, description_text) =
+                    extract_skill_frontmatter(&content, &fallback_name);
                 let (chars, estimated_tokens) = estimate_chars_and_tokens(&injected_text);
+                let (_, description_tokens) = estimate_chars_and_tokens(&description_text);
+                let is_long_description =
+                    enabled && description_tokens > LONG_SKILL_DESC_THRESHOLD_TOKENS;
                 items.push(FixedCostItem {
                     agent,
                     category: CostCategory::Skill,
@@ -806,6 +915,9 @@ fn scan_skills_dir(
                     mcp_mode: None,
                     lazy_potential_chars: 0,
                     lazy_potential_tokens: 0,
+                    is_duplicate: false,
+                    is_long_description,
+                    description_tokens,
                 });
             }
             Err(e) => warnings.push(redact_text(
@@ -818,25 +930,59 @@ fn scan_skills_dir(
 }
 
 pub fn extract_skill_prompt_metadata(content: &str, fallback_name: &str) -> (String, String) {
+    let (name, fm, _) = extract_skill_frontmatter(content, fallback_name);
+    (name, fm)
+}
+
+pub fn extract_skill_frontmatter(content: &str, fallback_name: &str) -> (String, String, String) {
     let trimmed = content.trim_start_matches('\u{feff}');
     if let Some(rest) = trimmed.strip_prefix("---")
         && let Some(end_idx) = rest.find("\n---")
     {
         let fm = &rest[..end_idx];
         let mut name = fallback_name.to_string();
+        let mut desc_lines: Vec<String> = Vec::new();
+        let mut in_desc = false;
+
         for line in fm.lines() {
-            let l = line.trim();
-            if let Some(val) = l.strip_prefix("name:") {
-                let v = val.trim().trim_matches(['"', '\'']);
-                if !v.is_empty() {
-                    name = v.to_string();
+            let trimmed_line = line.trim();
+            let is_indented = line.starts_with(' ') || line.starts_with('\t');
+
+            if in_desc {
+                if is_indented {
+                    if !trimmed_line.is_empty() {
+                        desc_lines.push(trimmed_line.to_string());
+                    }
+                    continue;
+                } else if trimmed_line.is_empty() {
+                    continue;
+                } else {
+                    in_desc = false;
+                }
+            }
+
+            if !is_indented {
+                if let Some(val) = trimmed_line.strip_prefix("name:") {
+                    let v = val.trim().trim_matches(['"', '\'']);
+                    if !v.is_empty() {
+                        name = v.to_string();
+                    }
+                } else if let Some(val) = trimmed_line.strip_prefix("description:") {
+                    let v = val.trim();
+                    in_desc = true;
+                    if !matches!(v, "" | ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                        let cleaned = v.trim_matches(['"', '\'']);
+                        if !cleaned.is_empty() {
+                            desc_lines.push(cleaned.to_string());
+                        }
+                    }
                 }
             }
         }
-        return (name, fm.trim().to_string());
+        return (name, fm.trim().to_string(), desc_lines.join(" "));
     }
     let snippet: String = trimmed.chars().take(300).collect();
-    (fallback_name.to_string(), snippet)
+    (fallback_name.to_string(), snippet, String::new())
 }
 
 fn find_latest_orca_mcp_dir(orca_sessions_dir: &Path) -> Option<PathBuf> {
@@ -901,6 +1047,9 @@ fn scan_mcp_json_config(
                 mcp_mode: Some(McpLoadMode::Eager),
                 lazy_potential_chars: 0,
                 lazy_potential_tokens: 0,
+                is_duplicate: false,
+                is_long_description: false,
+                description_tokens: 0,
             });
         }
     }
@@ -947,6 +1096,9 @@ fn scan_codex_mcp_toml(
                 mcp_mode: Some(McpLoadMode::Eager),
                 lazy_potential_chars: 0,
                 lazy_potential_tokens: 0,
+                is_duplicate: false,
+                is_long_description: false,
+                description_tokens: 0,
             });
             buf.clear();
             *enabled = true;
@@ -1007,6 +1159,9 @@ fn push_full_file_item(
                 mcp_mode: None,
                 lazy_potential_chars: 0,
                 lazy_potential_tokens: 0,
+                is_duplicate: false,
+                is_long_description: false,
+                description_tokens: 0,
             });
         }
         Err(e) => warnings.push(redact_text(

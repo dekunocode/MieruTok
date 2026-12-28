@@ -1,18 +1,15 @@
-use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 use tokenlens::core::audit::run_audit;
 use tokenlens::core::compare::compare_snapshots;
-use tokenlens::core::models::{CombinedReport, Lang};
-use tokenlens::core::prescribe::generate_prescriptions;
+use tokenlens::core::models::Lang;
 use tokenlens::core::preset::{apply_preset, init_presets, load_presets, plan_preset, restore_backup};
 use tokenlens::core::profile::run_profile;
 use tokenlens::core::snapshot::{load_snapshot, save_snapshot};
-use tokenlens::core::{ScanConfig, default_state_dir};
+use tokenlens::core::{ScanConfig, build_combined_report, default_state_dir};
 use tokenlens::render::{html, json, terminal};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -171,6 +168,7 @@ fn main() {
     };
 
     let mut cfg = ScanConfig::detect(days, redact);
+    cfg.state_dir = Some(state_dir.clone());
     if let Some(p) = cli.gemini_dir {
         cfg.gemini_dir = Some(p);
     }
@@ -205,7 +203,7 @@ fn main() {
             }
         }
         Some(Commands::Report { out, open, .. }) => {
-            let combined = build_combined(&cfg, lang);
+            let combined = build_combined_report(&cfg, lang);
             if let Some(out_path) = out {
                 write_html_file(&html::render_html(&combined, lang), &out_path, open);
             }
@@ -216,7 +214,7 @@ fn main() {
             }
         }
         Some(Commands::Snapshot { name, .. }) => {
-            let combined = build_combined(&cfg, lang);
+            let combined = build_combined_report(&cfg, lang);
             match save_snapshot(&combined, name.as_deref(), &state_dir) {
                 Ok((label, path)) => {
                     if cli.json {
@@ -256,7 +254,7 @@ fn main() {
             handle_preset(action, &cfg, &state_dir, lang, cli.json);
         }
         None => {
-            let combined = build_combined(&cfg, lang);
+            let combined = build_combined_report(&cfg, lang);
             if cli.json {
                 print_json(&combined);
             } else {
@@ -353,22 +351,6 @@ fn confirm_apply(lang: Lang) -> bool {
         matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
     } else {
         false
-    }
-}
-
-fn build_combined(cfg: &ScanConfig, lang: Lang) -> CombinedReport {
-    let start = Instant::now();
-    let audit = run_audit(cfg);
-    let profile = run_profile(cfg);
-    let prescriptions = generate_prescriptions(&audit, &profile, lang);
-    CombinedReport {
-        generated_at: Utc::now(),
-        days: cfg.days,
-        redacted: cfg.redact,
-        audit,
-        profile,
-        prescriptions,
-        total_elapsed_ms: start.elapsed().as_millis() as u64,
     }
 }
 

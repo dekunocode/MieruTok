@@ -92,6 +92,38 @@ pub struct FixedCostItem {
     pub lazy_potential_chars: u64,
     #[serde(default)]
     pub lazy_potential_tokens: u64,
+    #[serde(default)]
+    pub is_duplicate: bool,
+    #[serde(default)]
+    pub is_long_description: bool,
+    #[serde(default)]
+    pub description_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateSkillEntry {
+    pub group: String,
+    pub path: String,
+    pub estimated_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateSkillGroup {
+    pub agent: AgentKind,
+    pub name: String,
+    pub total_tokens: u64,
+    pub wasted_tokens: u64,
+    pub entries: Vec<DuplicateSkillEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongDescriptionSkill {
+    pub agent: AgentKind,
+    pub name: String,
+    pub group: String,
+    pub path: String,
+    pub description_tokens: u64,
+    pub estimated_savable_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +152,10 @@ pub struct AuditReport {
     pub by_category: Vec<GroupCostSummary>,
     pub by_plugin: Vec<GroupCostSummary>,
     pub items: Vec<FixedCostItem>,
+    #[serde(default)]
+    pub duplicate_skills: Vec<DuplicateSkillGroup>,
+    #[serde(default)]
+    pub long_description_skills: Vec<LongDescriptionSkill>,
     pub warnings: Vec<String>,
 }
 
