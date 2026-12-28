@@ -1,5 +1,5 @@
 use crate::core::models::{
-    AgentKind, AuditReport, CostCategory, FixedCostItem, GroupCostSummary,
+    AgentKind, AuditReport, CostCategory, FixedCostItem, GroupCostSummary, McpLoadMode,
 };
 use crate::core::redact::{redact_path, redact_text};
 use crate::core::tokenizer::estimate_chars_and_tokens;
@@ -10,6 +10,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+#[derive(Debug, Default)]
+struct McpServerConfigInfo {
+    disabled: bool,
+    server_eager: bool,
+    eager_tools: HashSet<String>,
+}
+
 pub fn run_audit(config: &ScanConfig) -> AuditReport {
     let mut items = Vec::new();
     let mut warnings = Vec::new();
@@ -18,15 +25,19 @@ pub fn run_audit(config: &ScanConfig) -> AuditReport {
     scan_codex(config, &mut items, &mut warnings);
     scan_claude_code(config, &mut items, &mut warnings);
 
-    // Sort items by estimated tokens descending, then name ascending
     items.sort_by(|a, b| {
         b.estimated_tokens
             .cmp(&a.estimated_tokens)
+            .then_with(|| b.lazy_potential_tokens.cmp(&a.lazy_potential_tokens))
             .then_with(|| a.name.cmp(&b.name))
     });
 
     let mut total_chars = 0u64;
     let mut total_estimated_tokens = 0u64;
+    let mut eager_mcp_tokens = 0u64;
+    let mut lazy_mcp_catalog_tokens = 0u64;
+    let mut total_lazy_potential_chars = 0u64;
+    let mut total_lazy_potential_tokens = 0u64;
     let mut active_items = 0usize;
     let mut disabled_items = 0usize;
 
@@ -42,6 +53,17 @@ pub fn run_audit(config: &ScanConfig) -> AuditReport {
         active_items += 1;
         total_chars += item.chars;
         total_estimated_tokens += item.estimated_tokens;
+        total_lazy_potential_chars += item.lazy_potential_chars;
+        total_lazy_potential_tokens += item.lazy_potential_tokens;
+
+        if item.category == CostCategory::Mcp {
+            match item.mcp_mode {
+                Some(McpLoadMode::Lazy) => lazy_mcp_catalog_tokens += item.estimated_tokens,
+                Some(McpLoadMode::Eager) | Some(McpLoadMode::Mixed) | None => {
+                    eager_mcp_tokens += item.estimated_tokens;
+                }
+            }
+        }
 
         let a = agent_map
             .entry(item.agent.display_name().to_string())
@@ -50,7 +72,12 @@ pub fn run_audit(config: &ScanConfig) -> AuditReport {
         a.1 += item.chars;
         a.2 += item.estimated_tokens;
 
-        let cat_key = format!("{:?}", item.category);
+        let cat_key = match (item.category, item.mcp_mode) {
+            (CostCategory::Mcp, Some(McpLoadMode::Lazy)) => "Mcp (Lazy Catalog)".to_string(),
+            (CostCategory::Mcp, Some(McpLoadMode::Eager)) => "Mcp (Eager)".to_string(),
+            (CostCategory::Mcp, Some(McpLoadMode::Mixed)) => "Mcp (Mixed)".to_string(),
+            _ => format!("{:?}", item.category),
+        };
         let c = cat_map.entry(cat_key).or_default();
         c.0 += 1;
         c.1 += item.chars;
@@ -81,6 +108,10 @@ pub fn run_audit(config: &ScanConfig) -> AuditReport {
     AuditReport {
         total_chars,
         total_estimated_tokens,
+        eager_mcp_tokens,
+        lazy_mcp_catalog_tokens,
+        total_lazy_potential_chars,
+        total_lazy_potential_tokens,
         active_items,
         disabled_items,
         by_agent: to_sorted_vec(agent_map),
@@ -99,7 +130,6 @@ fn scan_antigravity(
     let home = config.home_dir.as_deref();
 
     if let Some(gemini_dir) = &config.gemini_dir {
-        // 1. Global GEMINI.md
         let gemini_md = gemini_dir.join("GEMINI.md");
         if gemini_md.is_file() {
             push_full_file_item(
@@ -117,8 +147,10 @@ fn scan_antigravity(
         }
 
         let cfg_dir = gemini_dir.join("config");
+        let plugin_enabled_map = parse_antigravity_plugin_states(&cfg_dir.join("config.json"));
+        let mut plugin_mcp_servers: HashMap<String, String> = HashMap::new();
+
         if cfg_dir.is_dir() {
-            // 2. Rules in ~/.gemini/config/rules
             scan_rules_dir(
                 AgentKind::Antigravity,
                 &cfg_dir.join("rules"),
@@ -130,7 +162,6 @@ fn scan_antigravity(
                 warnings,
             );
 
-            // 3. Skills in ~/.gemini/config/skills
             scan_skills_dir(
                 AgentKind::Antigravity,
                 &cfg_dir.join("skills"),
@@ -142,53 +173,91 @@ fn scan_antigravity(
                 warnings,
             );
 
-            // 4. Plugins in ~/.gemini/config/plugins (check config.json enabled flag)
-            let plugin_enabled_map = parse_antigravity_plugin_states(&cfg_dir.join("config.json"));
             let plugins_dir = cfg_dir.join("plugins");
             if plugins_dir.is_dir()
-                && let Ok(entries) = fs::read_dir(&plugins_dir) {
-                    for entry in entries.flatten() {
-                        let ppath = entry.path();
-                        if !ppath.is_dir() {
-                            continue;
-                        }
-                        let plugin_name = entry.file_name().to_string_lossy().to_string();
-                        let enabled = *plugin_enabled_map.get(&plugin_name).unwrap_or(&true);
-                        let group = format!("plugin:{plugin_name}");
-
-                        scan_rules_dir(
-                            AgentKind::Antigravity,
-                            &ppath.join("rules"),
-                            &group,
-                            enabled,
-                            home,
-                            config.redact,
-                            items,
-                            warnings,
-                        );
-                        scan_skills_dir(
-                            AgentKind::Antigravity,
-                            &ppath.join("skills"),
-                            &group,
-                            enabled,
-                            home,
-                            config.redact,
-                            items,
-                            warnings,
-                        );
+                && let Ok(entries) = fs::read_dir(&plugins_dir)
+            {
+                for entry in entries.flatten() {
+                    let ppath = entry.path();
+                    if !ppath.is_dir() {
+                        continue;
                     }
+                    let plugin_name = entry.file_name().to_string_lossy().to_string();
+                    let enabled = *plugin_enabled_map.get(&plugin_name).unwrap_or(&true);
+                    let group = format!("plugin:{plugin_name}");
+
+                    if enabled {
+                        collect_plugin_mcp_servers(&plugin_name, &ppath, &mut plugin_mcp_servers);
+                    }
+
+                    scan_rules_dir(
+                        AgentKind::Antigravity,
+                        &ppath.join("rules"),
+                        &group,
+                        enabled,
+                        home,
+                        config.redact,
+                        items,
+                        warnings,
+                    );
+                    scan_skills_dir(
+                        AgentKind::Antigravity,
+                        &ppath.join("skills"),
+                        &group,
+                        enabled,
+                        home,
+                        config.redact,
+                        items,
+                        warnings,
+                    );
                 }
+            }
         }
 
-        // 5. MCP schemas from ~/.gemini/antigravity/mcp or latest Orca session mcp/
-        let plugin_enabled_map = parse_antigravity_plugin_states(&cfg_dir.join("config.json"));
+        // Parse mcp_config.json to know which servers are configured & which tools are Eager vs Lazy
+        let mcp_cfg_path = cfg_dir.join("mcp_config.json");
+        let mcp_cfg_map = parse_antigravity_mcp_config(&mcp_cfg_path);
+
+        // Determine active session MCP directory (Orca latest session has only currently-loaded MCPs)
+        let latest_orca_mcp = config
+            .orca_sessions_dir
+            .as_deref()
+            .and_then(find_latest_orca_mcp_dir);
+        let latest_orca_servers = latest_orca_mcp
+            .as_deref()
+            .map(list_subdir_names)
+            .unwrap_or_default();
+
         let mut seen_mcp = HashSet::new();
         let agy_mcp = gemini_dir.join("antigravity").join("mcp");
+
+        // Prefer latest Orca session mcp/ first (exact live set), then ~/.gemini/antigravity/mcp/
+        let has_authoritative_config =
+            !mcp_cfg_map.is_empty() || !latest_orca_servers.is_empty() || !plugin_mcp_servers.is_empty();
+
+        if let Some(orca_mcp_dir) = &latest_orca_mcp {
+            scan_antigravity_mcp_dir(
+                orca_mcp_dir,
+                &mcp_cfg_map,
+                &plugin_enabled_map,
+                &plugin_mcp_servers,
+                &latest_orca_servers,
+                has_authoritative_config,
+                &mut seen_mcp,
+                home,
+                config.redact,
+                items,
+                warnings,
+            );
+        }
         if agy_mcp.is_dir() {
-            scan_mcp_schema_dir(
-                AgentKind::Antigravity,
+            scan_antigravity_mcp_dir(
                 &agy_mcp,
+                &mcp_cfg_map,
                 &plugin_enabled_map,
+                &plugin_mcp_servers,
+                &latest_orca_servers,
+                has_authoritative_config,
                 &mut seen_mcp,
                 home,
                 config.redact,
@@ -196,51 +265,272 @@ fn scan_antigravity(
                 warnings,
             );
         }
-        if seen_mcp.is_empty()
-            && let Some(orca_dir) = &config.orca_sessions_dir
-            && let Some(latest_mcp) = find_latest_orca_mcp_dir(orca_dir)
-        {
-            scan_mcp_schema_dir(
-                AgentKind::Antigravity,
-                &latest_mcp,
-                &plugin_enabled_map,
-                &mut seen_mcp,
-                home,
-                config.redact,
-                items,
-                warnings,
-            );
-        }
-        // Fallback: if no materialized schema dir, inspect mcp_config.json
-        let mcp_cfg = cfg_dir.join("mcp_config.json");
-        if seen_mcp.is_empty() && mcp_cfg.is_file() {
-            scan_mcp_json_config(
-                AgentKind::Antigravity,
-                &mcp_cfg,
-                home,
-                config.redact,
-                items,
-                warnings,
-            );
+
+        // If any server in mcp_config.json wasn't materialized as a schema directory yet, include its config entry
+        if mcp_cfg_path.is_file() {
+            for (name, info) in &mcp_cfg_map {
+                if seen_mcp.contains(name) {
+                    continue;
+                }
+                let (chars, tokens) = estimate_chars_and_tokens(name);
+                let mode = if info.server_eager || !info.eager_tools.is_empty() {
+                    McpLoadMode::Eager
+                } else {
+                    McpLoadMode::Lazy
+                };
+                items.push(FixedCostItem {
+                    agent: AgentKind::Antigravity,
+                    category: CostCategory::Mcp,
+                    name: name.clone(),
+                    group: "mcp".to_string(),
+                    path: redact_path(&mcp_cfg_path, home, config.redact),
+                    chars,
+                    estimated_tokens: tokens,
+                    enabled: !info.disabled,
+                    mcp_mode: Some(mode),
+                    lazy_potential_chars: 0,
+                    lazy_potential_tokens: 0,
+                });
+            }
         }
     }
 
-    // 6. Shared ~/.agents/skills and ~/.agents/rules
     if let Some(agents_dir) = &config.agents_dir
-        && agents_dir.is_dir() {
-            scan_skills_dir(
-                AgentKind::Antigravity,
-                &agents_dir.join("skills"),
-                "agents/skills",
-                true,
-                home,
-                config.redact,
-                items,
-                warnings,
-            );
-            // Note: ~/.agents/rules is often synced into GEMINI.md/AGENTS.md, so only scan if not already present
-            // Actually, let's avoid double counting ~/.agents/rules if it's purely a source template directory.
+        && agents_dir.is_dir()
+    {
+        scan_skills_dir(
+            AgentKind::Antigravity,
+            &agents_dir.join("skills"),
+            "agents/skills",
+            true,
+            home,
+            config.redact,
+            items,
+            warnings,
+        );
+    }
+}
+
+fn collect_plugin_mcp_servers(
+    plugin_name: &str,
+    plugin_dir: &Path,
+    out: &mut HashMap<String, String>,
+) {
+    for fname in ["mcp.json", ".mcp.json"] {
+        let p = plugin_dir.join(fname);
+        let Ok(content) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&content) else {
+            continue;
+        };
+        if let Some(servers) = val.get("mcpServers").and_then(Value::as_object) {
+            for server_name in servers.keys() {
+                out.insert(format!("{plugin_name}_{server_name}"), plugin_name.to_string());
+                out.insert(server_name.clone(), plugin_name.to_string());
+            }
         }
+    }
+}
+
+fn parse_antigravity_mcp_config(path: &Path) -> HashMap<String, McpServerConfigInfo> {
+    let mut map = HashMap::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return map;
+    };
+    let Some(servers) = val.get("mcpServers").and_then(Value::as_object) else {
+        return map;
+    };
+    for (name, cfg) in servers {
+        let disabled = cfg
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let server_eager = cfg.get("eager").and_then(Value::as_bool).unwrap_or(false);
+        let mut eager_tools = HashSet::new();
+        if let Some(tools) = cfg.get("tools").and_then(Value::as_object) {
+            for (tname, tcfg) in tools {
+                if tcfg.get("eager").and_then(Value::as_bool).unwrap_or(false) {
+                    eager_tools.insert(tname.clone());
+                }
+            }
+        }
+        map.insert(
+            name.clone(),
+            McpServerConfigInfo {
+                disabled,
+                server_eager,
+                eager_tools,
+            },
+        );
+    }
+    map
+}
+
+fn list_subdir_names(dir: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                set.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    set
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_antigravity_mcp_dir(
+    mcp_dir: &Path,
+    mcp_cfg_map: &HashMap<String, McpServerConfigInfo>,
+    plugin_enabled_map: &HashMap<String, bool>,
+    plugin_mcp_servers: &HashMap<String, String>,
+    latest_orca_servers: &HashSet<String>,
+    has_authoritative_config: bool,
+    seen: &mut HashSet<String>,
+    home: Option<&Path>,
+    redact: bool,
+    items: &mut Vec<FixedCostItem>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(entries) = fs::read_dir(mcp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let server_dir = entry.path();
+        if !server_dir.is_dir() {
+            continue;
+        }
+        let server_name = entry.file_name().to_string_lossy().to_string();
+        if !seen.insert(server_name.clone()) {
+            continue;
+        }
+
+        // Determine whether this MCP server is active or a stale cached directory
+        let cfg_info = mcp_cfg_map.get(&server_name);
+        let in_mcp_cfg = cfg_info.is_some();
+        let in_plugin = plugin_mcp_servers.contains_key(&server_name);
+        let in_live_orca = latest_orca_servers.contains(&server_name);
+        let explicitly_disabled_plugin = plugin_enabled_map.get(&server_name) == Some(&false);
+
+        let enabled = if explicitly_disabled_plugin {
+            false
+        } else if let Some(info) = cfg_info {
+            !info.disabled
+        } else if has_authoritative_config {
+            in_plugin || in_live_orca
+        } else {
+            true
+        };
+
+        let mut eager_chars = 0u64;
+        let mut eager_tokens = 0u64;
+        let mut lazy_pot_chars = 0u64;
+        let mut lazy_pot_tokens = 0u64;
+        let mut lazy_catalog_buf = String::new();
+        let mut eager_tool_count = 0usize;
+        let mut lazy_tool_count = 0usize;
+        let mut file_count = 0usize;
+
+        for fentry in WalkDir::new(&server_dir).max_depth(2).into_iter().flatten() {
+            let fpath = fentry.path();
+            if !fpath.is_file() {
+                continue;
+            }
+            let ext = fpath.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let ext_lower = ext.to_ascii_lowercase();
+            if !matches!(ext_lower.as_str(), "json" | "md") {
+                continue;
+            }
+            let stem = fpath
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+
+            match fs::read_to_string(fpath) {
+                Ok(text) => {
+                    file_count += 1;
+                    let (c, t) = estimate_chars_and_tokens(&text);
+                    if ext_lower == "md" {
+                        // instructions.md is a lazy pointer in <mcp_servers> unless explicitly read
+                        lazy_pot_chars += c;
+                        lazy_pot_tokens += t;
+                        lazy_catalog_buf.push_str("Instructions: instructions.md\n");
+                    } else {
+                        let is_eager = if let Some(info) = cfg_info {
+                            info.server_eager || info.eager_tools.contains(&stem)
+                        } else if !in_mcp_cfg && !has_authoritative_config {
+                            // Standalone mock dir without mcp_config.json defaults to Eager
+                            true
+                        } else {
+                            // Plugin / Orca MCP without explicit eager:true defaults to Lazy in Antigravity
+                            false
+                        };
+
+                        if is_eager {
+                            eager_chars += c;
+                            eager_tokens += t;
+                            eager_tool_count += 1;
+                        } else {
+                            lazy_pot_chars += c;
+                            lazy_pot_tokens += t;
+                            lazy_catalog_buf.push_str(&stem);
+                            lazy_catalog_buf.push('\n');
+                            lazy_tool_count += 1;
+                        }
+                    }
+                }
+                Err(e) => warnings.push(redact_text(
+                    &format!("Failed to read {}: {e}", fpath.display()),
+                    home,
+                    redact,
+                )),
+            }
+        }
+
+        if file_count == 0 {
+            continue;
+        }
+
+        // Lazy tools still occupy a compact tool-name list in the system prompt every turn
+        if !lazy_catalog_buf.is_empty() {
+            let header = format!("# {server_name}\n");
+            let full_catalog = format!("{header}{lazy_catalog_buf}");
+            let (cat_c, cat_t) = estimate_chars_and_tokens(&full_catalog);
+            eager_chars += cat_c;
+            eager_tokens += cat_t;
+        }
+
+        let mcp_mode = match (eager_tool_count > 0, lazy_tool_count > 0) {
+            (true, false) => McpLoadMode::Eager,
+            (false, true) => McpLoadMode::Lazy,
+            (true, true) => McpLoadMode::Mixed,
+            (false, false) => McpLoadMode::Lazy,
+        };
+
+        let group = plugin_mcp_servers
+            .get(&server_name)
+            .map(|p| format!("plugin:{p}"))
+            .unwrap_or_else(|| "mcp".to_string());
+
+        items.push(FixedCostItem {
+            agent: AgentKind::Antigravity,
+            category: CostCategory::Mcp,
+            name: server_name,
+            group,
+            path: redact_path(&server_dir, home, redact),
+            chars: eager_chars,
+            estimated_tokens: eager_tokens,
+            enabled,
+            mcp_mode: Some(mcp_mode),
+            lazy_potential_chars: lazy_pot_chars,
+            lazy_potential_tokens: lazy_pot_tokens,
+        });
+    }
 }
 
 fn scan_codex(config: &ScanConfig, items: &mut Vec<FixedCostItem>, warnings: &mut Vec<String>) {
@@ -341,40 +631,44 @@ fn scan_claude_code(
 
     let plugins_dir = claude_dir.join("plugins");
     if plugins_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&plugins_dir) {
-            for entry in entries.flatten() {
-                let ppath = entry.path();
-                if !ppath.is_dir() {
-                    continue;
-                }
-                let plugin_name = entry.file_name().to_string_lossy().to_string();
-                if plugin_name.starts_with('.') || plugin_name == "cache" || plugin_name == "marketplaces" {
-                    continue;
-                }
-                let enabled = *enabled_plugins.get(&plugin_name).unwrap_or(&true);
-                let group = format!("plugin:{plugin_name}");
-                scan_rules_dir(
-                    AgentKind::ClaudeCode,
-                    &ppath.join("rules"),
-                    &group,
-                    enabled,
-                    home,
-                    config.redact,
-                    items,
-                    warnings,
-                );
-                scan_skills_dir(
-                    AgentKind::ClaudeCode,
-                    &ppath.join("skills"),
-                    &group,
-                    enabled,
-                    home,
-                    config.redact,
-                    items,
-                    warnings,
-                );
+        && let Ok(entries) = fs::read_dir(&plugins_dir)
+    {
+        for entry in entries.flatten() {
+            let ppath = entry.path();
+            if !ppath.is_dir() {
+                continue;
             }
+            let plugin_name = entry.file_name().to_string_lossy().to_string();
+            if plugin_name.starts_with('.')
+                || plugin_name == "cache"
+                || plugin_name == "marketplaces"
+            {
+                continue;
+            }
+            let enabled = *enabled_plugins.get(&plugin_name).unwrap_or(&true);
+            let group = format!("plugin:{plugin_name}");
+            scan_rules_dir(
+                AgentKind::ClaudeCode,
+                &ppath.join("rules"),
+                &group,
+                enabled,
+                home,
+                config.redact,
+                items,
+                warnings,
+            );
+            scan_skills_dir(
+                AgentKind::ClaudeCode,
+                &ppath.join("skills"),
+                &group,
+                enabled,
+                home,
+                config.redact,
+                items,
+                warnings,
+            );
         }
+    }
 
     if settings_path.is_file() {
         scan_mcp_json_config(
@@ -388,7 +682,7 @@ fn scan_claude_code(
     }
 }
 
-fn parse_antigravity_plugin_states(config_json: &Path) -> HashMap<String, bool> {
+pub fn parse_antigravity_plugin_states(config_json: &Path) -> HashMap<String, bool> {
     let mut map = HashMap::new();
     let Ok(content) = fs::read_to_string(config_json) else {
         return map;
@@ -497,7 +791,8 @@ fn scan_skills_dir(
 
         match fs::read_to_string(path) {
             Ok(content) => {
-                let (skill_name, injected_text) = extract_skill_prompt_metadata(&content, &fallback_name);
+                let (skill_name, injected_text) =
+                    extract_skill_prompt_metadata(&content, &fallback_name);
                 let (chars, estimated_tokens) = estimate_chars_and_tokens(&injected_text);
                 items.push(FixedCostItem {
                     agent,
@@ -508,6 +803,9 @@ fn scan_skills_dir(
                     chars,
                     estimated_tokens,
                     enabled,
+                    mcp_mode: None,
+                    lazy_potential_chars: 0,
+                    lazy_potential_tokens: 0,
                 });
             }
             Err(e) => warnings.push(redact_text(
@@ -519,93 +817,26 @@ fn scan_skills_dir(
     }
 }
 
-/// Extracts the per-turn injected metadata (frontmatter name + description) from a SKILL.md file.
 pub fn extract_skill_prompt_metadata(content: &str, fallback_name: &str) -> (String, String) {
     let trimmed = content.trim_start_matches('\u{feff}');
     if let Some(rest) = trimmed.strip_prefix("---")
-        && let Some(end_idx) = rest.find("\n---") {
-            let fm = &rest[..end_idx];
-            let mut name = fallback_name.to_string();
-            for line in fm.lines() {
-                let l = line.trim();
-                if let Some(val) = l.strip_prefix("name:") {
-                    let v = val.trim().trim_matches(['"', '\'']);
-                    if !v.is_empty() {
-                        name = v.to_string();
-                    }
+        && let Some(end_idx) = rest.find("\n---")
+    {
+        let fm = &rest[..end_idx];
+        let mut name = fallback_name.to_string();
+        for line in fm.lines() {
+            let l = line.trim();
+            if let Some(val) = l.strip_prefix("name:") {
+                let v = val.trim().trim_matches(['"', '\'']);
+                if !v.is_empty() {
+                    name = v.to_string();
                 }
             }
-            return (name, fm.trim().to_string());
         }
+        return (name, fm.trim().to_string());
+    }
     let snippet: String = trimmed.chars().take(300).collect();
     (fallback_name.to_string(), snippet)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_mcp_schema_dir(
-    agent: AgentKind,
-    mcp_dir: &Path,
-    plugin_enabled_map: &HashMap<String, bool>,
-    seen: &mut HashSet<String>,
-    home: Option<&Path>,
-    redact: bool,
-    items: &mut Vec<FixedCostItem>,
-    warnings: &mut Vec<String>,
-) {
-    let Ok(entries) = fs::read_dir(mcp_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let server_dir = entry.path();
-        if !server_dir.is_dir() {
-            continue;
-        }
-        let server_name = entry.file_name().to_string_lossy().to_string();
-        if !seen.insert(server_name.clone()) {
-            continue;
-        }
-        let enabled = *plugin_enabled_map.get(&server_name).unwrap_or(&true);
-        let mut combined_chars = 0u64;
-        let mut combined_tokens = 0u64;
-        let mut file_count = 0usize;
-
-        for fentry in WalkDir::new(&server_dir).max_depth(2).into_iter().flatten() {
-            let fpath = fentry.path();
-            if !fpath.is_file() {
-                continue;
-            }
-            let ext = fpath.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext.to_ascii_lowercase().as_str(), "json" | "md") {
-                continue;
-            }
-            match fs::read_to_string(fpath) {
-                Ok(text) => {
-                    let (c, t) = estimate_chars_and_tokens(&text);
-                    combined_chars += c;
-                    combined_tokens += t;
-                    file_count += 1;
-                }
-                Err(e) => warnings.push(redact_text(
-                    &format!("Failed to read {}: {e}", fpath.display()),
-                    home,
-                    redact,
-                )),
-            }
-        }
-
-        if file_count > 0 {
-            items.push(FixedCostItem {
-                agent,
-                category: CostCategory::Mcp,
-                name: server_name,
-                group: "mcp".to_string(),
-                path: redact_path(&server_dir, home, redact),
-                chars: combined_chars,
-                estimated_tokens: combined_tokens,
-                enabled,
-            });
-        }
-    }
 }
 
 fn find_latest_orca_mcp_dir(orca_sessions_dir: &Path) -> Option<PathBuf> {
@@ -618,10 +849,11 @@ fn find_latest_orca_mcp_dir(orca_sessions_dir: &Path) -> Option<PathBuf> {
             let mcp = entry.path().join("mcp");
             if mcp.is_dir()
                 && let Ok(meta) = fs::metadata(&mcp)
-                    && let Ok(mtime) = meta.modified()
-                        && best.as_ref().is_none_or(|(b, _)| mtime > *b) {
-                            best = Some((mtime, mcp));
-                        }
+                && let Ok(mtime) = meta.modified()
+                && best.as_ref().is_none_or(|(b, _)| mtime > *b)
+            {
+                best = Some((mtime, mcp));
+            }
         }
     }
     best.map(|(_, p)| p)
@@ -666,6 +898,9 @@ fn scan_mcp_json_config(
                 chars,
                 estimated_tokens,
                 enabled,
+                mcp_mode: Some(McpLoadMode::Eager),
+                lazy_potential_chars: 0,
+                lazy_potential_tokens: 0,
             });
         }
     }
@@ -709,6 +944,9 @@ fn scan_codex_mcp_toml(
                 chars,
                 estimated_tokens,
                 enabled: *enabled,
+                mcp_mode: Some(McpLoadMode::Eager),
+                lazy_potential_chars: 0,
+                lazy_potential_tokens: 0,
             });
             buf.clear();
             *enabled = true;
@@ -766,6 +1004,9 @@ fn push_full_file_item(
                 chars,
                 estimated_tokens,
                 enabled,
+                mcp_mode: None,
+                lazy_potential_chars: 0,
+                lazy_potential_tokens: 0,
             });
         }
         Err(e) => warnings.push(redact_text(

@@ -61,37 +61,42 @@ pub fn generate_prescriptions(
         });
     }
 
-    // 2. Heavy MCP Schemas (> 1,500 est. tokens)
+    // 2. Heavy Eager MCP Schemas (> 1,000 est. tokens per turn)
     for item in audit
         .items
         .iter()
-        .filter(|i| i.enabled && i.category == CostCategory::Mcp && i.estimated_tokens >= 1_500)
+        .filter(|i| i.enabled && i.category == CostCategory::Mcp && i.estimated_tokens >= 1_000)
         .take(3)
     {
         let impact = item.estimated_tokens.saturating_mul(observed_turns);
-        let severity = if item.estimated_tokens >= 5_000 {
+        let severity = if item.estimated_tokens >= 3_000 {
             Severity::High
         } else {
             Severity::Medium
         };
+        let mode_str = item.mcp_mode.map_or("eager", |m| m.label());
         let (title, detail, action) = match lang {
             Lang::Ja => (
-                format!("大容量 MCP スキーマ: {} ({})", item.name, item.agent),
+                format!("常駐 Eager MCP スキーマ: {} ({}, {})", item.name, item.agent, mode_str),
                 format!(
-                    "ツール定義＋手順書が約 {} tok ({} 文字)。常時ロードされる場合、毎ターンの固定費を押し上げます。",
+                    "毎ターン約 {} tok ({} 文字) を確定消費（直近 {} ターン換算で最大 {} tok）。",
                     fmt_num(item.estimated_tokens),
-                    fmt_num(item.chars)
+                    fmt_num(item.chars),
+                    fmt_num(profile.totals.turns),
+                    fmt_num(impact)
                 ),
-                "普段使わない MCP サーバーを無効化するか、遅延ロード（lazy loading）設定にしてください。".to_string(),
+                "常用しない MCP ツールは eager 設定を外して Lazy 化するか、`tokenlens preset apply minimal --dry-run` で削減効果を確認してください。".to_string(),
             ),
             Lang::En => (
-                format!("Large MCP schema: {} ({})", item.name, item.agent),
+                format!("Always-on Eager MCP schema: {} ({}, {})", item.name, item.agent, mode_str),
                 format!(
-                    "Tool schemas and instructions total ~{} tok ({} chars), inflating per-turn overhead when eagerly loaded.",
+                    "Consumes ~{} tok ({} chars) every turn (up to {} tok across {} observed turns).",
                     fmt_num(item.estimated_tokens),
-                    fmt_num(item.chars)
+                    fmt_num(item.chars),
+                    fmt_num(impact),
+                    fmt_num(profile.totals.turns)
                 ),
-                "Disable unused MCP servers or switch them to lazy-loaded mode.".to_string(),
+                "Switch non-essential MCP tools to lazy mode or preview `tokenlens preset apply minimal --dry-run`.".to_string(),
             ),
         };
         list.push(Prescription {
@@ -136,33 +141,44 @@ pub fn generate_prescriptions(
             .collect();
         unused_vec.sort_by_key(|item| std::cmp::Reverse(item.2));
 
-        for (group, cnt, tok) in unused_vec.into_iter().take(2) {
+        for (group, cnt, tok) in unused_vec.into_iter().take(3) {
             let impact = tok.saturating_mul(observed_turns);
             let severity = if tok >= 1_500 {
                 Severity::High
             } else {
                 Severity::Medium
             };
+            let is_plugin = group.starts_with("plugin:");
             let (title, detail, action) = match lang {
                 Lang::Ja => (
-                    format!("未使用スキル群: {} ({} 件)", group, cnt),
+                    format!("未使用スキル群: {} ({} 件 / -{} tok/ターン見込)", group, cnt, fmt_num(tok)),
                     format!(
-                        "直近 {} 日間で一度も読み込まれていないスキルが {} 件あり、一覧注入だけで毎ターン約 {} tok を消費しています。",
+                        "直近 {} 日間で一度も読み込まれていないスキルが {} 件あり、一覧注入だけで毎ターン約 {} tok（期間換算 {} tok）を消費しています。",
                         profile.days,
                         cnt,
-                        fmt_num(tok)
+                        fmt_num(tok),
+                        fmt_num(impact)
                     ),
-                    "不要なプラグインを無効化するか、使わないスキルを別フォルダへ退避してください。".to_string(),
+                    if is_plugin {
+                        "不要なプラグインを無効化すると毎ターン固定費を削減できます。`tokenlens preset apply dev --dry-run` で事前確認してください。".to_string()
+                    } else {
+                        "使わないスキルを別フォルダへ退避すると毎ターン固定費を削減できます。".to_string()
+                    },
                 ),
                 Lang::En => (
-                    format!("Unused skills group: {} ({} skills)", group, cnt),
+                    format!("Unused skills group: {} ({} skills / save ~{} tok/turn)", group, cnt, fmt_num(tok)),
                     format!(
-                        "{} skills had 0 invocations in the last {} days, adding ~{} tok/turn in skill catalog metadata.",
+                        "{} skills had 0 invocations in the last {} days, adding ~{} tok/turn (~{} tok across observed turns).",
                         cnt,
                         profile.days,
-                        fmt_num(tok)
+                        fmt_num(tok),
+                        fmt_num(impact)
                     ),
-                    "Disable unused plugins or archive inactive skills outside the active skills directory.".to_string(),
+                    if is_plugin {
+                        "Disable unused plugins to cut per-turn overhead; preview with `tokenlens preset apply dev --dry-run`.".to_string()
+                    } else {
+                        "Archive inactive skills outside the active skills directory to reduce per-turn catalog size.".to_string()
+                    },
                 ),
             };
             list.push(Prescription {

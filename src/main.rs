@@ -1,14 +1,18 @@
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use tokenlens::core::audit::run_audit;
+use tokenlens::core::compare::compare_snapshots;
 use tokenlens::core::models::{CombinedReport, Lang};
 use tokenlens::core::prescribe::generate_prescriptions;
+use tokenlens::core::preset::{apply_preset, init_presets, load_presets, plan_preset, restore_backup};
 use tokenlens::core::profile::run_profile;
-use tokenlens::core::ScanConfig;
+use tokenlens::core::snapshot::{load_snapshot, save_snapshot};
+use tokenlens::core::{ScanConfig, default_state_dir};
 use tokenlens::render::{html, json, terminal};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -45,6 +49,10 @@ struct Cli {
     #[arg(long, global = true)]
     no_redact: bool,
 
+    /// Override TokenLens state directory (snapshots, presets, backups)
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+
     /// Override Antigravity ~/.gemini directory
     #[arg(long, global = true)]
     gemini_dir: Option<PathBuf>,
@@ -71,7 +79,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// X-ray per-turn fixed costs (rules, skills, plugins, MCP schemas)
+    /// X-ray per-turn fixed costs (rules, skills, plugins, Eager/Lazy MCP schemas)
     Audit,
     /// Profile actual token usage, cache hit rate, cache expiries, and tool bloat
     Profile {
@@ -91,16 +99,74 @@ enum Commands {
         #[arg(long)]
         open: bool,
     },
+    /// Save current audit + profile metrics as a named snapshot
+    Snapshot {
+        /// Optional snapshot label (default: timestamp)
+        #[arg(long)]
+        name: Option<String>,
+        /// Analysis window in days (0 = all time)
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
+    /// Compare two snapshots (Before / After)
+    Compare {
+        /// Before snapshot label or JSON path
+        before: String,
+        /// After snapshot label or JSON path
+        after: String,
+        /// Write self-contained diff HTML report to this path
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Open generated diff HTML in the default browser
+        #[arg(long)]
+        open: bool,
+    },
+    /// Safely switch Antigravity plugin & MCP profiles with automatic backup/restore
+    Preset {
+        #[command(subcommand)]
+        action: PresetCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PresetCommands {
+    /// Initialize editable presets.toml in the state directory
+    Init,
+    /// List available presets
+    List,
+    /// Show details of a preset
+    Show {
+        /// Preset name (minimal, dev, web, full, or custom)
+        name: String,
+    },
+    /// Apply a preset (use --dry-run to preview safely)
+    Apply {
+        /// Preset name to apply
+        name: String,
+        /// Preview changes and token savings without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Restore config.json & mcp_config.json from a backup (defaults to latest)
+    Restore {
+        /// Backup name (e.g. backup-initial or backup-YYYYMMDD-HHMMSS)
+        backup_name: Option<String>,
+    },
 }
 
 fn main() {
     let cli = Cli::parse();
     let lang: Lang = cli.lang.into();
     let redact = !cli.no_redact;
+    let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
 
     let days = match &cli.command {
         Some(Commands::Profile { days }) => *days,
         Some(Commands::Report { days, .. }) => *days,
+        Some(Commands::Snapshot { days, .. }) => *days,
         _ => 14,
     };
 
@@ -141,13 +207,53 @@ fn main() {
         Some(Commands::Report { out, open, .. }) => {
             let combined = build_combined(&cfg, lang);
             if let Some(out_path) = out {
-                write_html_report(&combined, &out_path, lang, open);
+                write_html_file(&html::render_html(&combined, lang), &out_path, open);
             }
             if cli.json {
                 print_json(&combined);
             } else {
                 print!("{}", terminal::render_summary(&combined, lang));
             }
+        }
+        Some(Commands::Snapshot { name, .. }) => {
+            let combined = build_combined(&cfg, lang);
+            match save_snapshot(&combined, name.as_deref(), &state_dir) {
+                Ok((label, path)) => {
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "label": label,
+                            "path": path.to_string_lossy(),
+                            "fixed_tokens": combined.audit.total_estimated_tokens,
+                            "lazy_potential_tokens": combined.audit.total_lazy_potential_tokens,
+                            "cache_hit_rate": combined.profile.cache_hit_rate
+                        }));
+                    } else {
+                        println!("Snapshot '{label}' saved to {}", path.display());
+                    }
+                }
+                Err(e) => die(&e),
+            }
+        }
+        Some(Commands::Compare {
+            before,
+            after,
+            out,
+            open,
+        }) => {
+            let b = load_snapshot(&before, &state_dir).unwrap_or_else(|e| die(&e));
+            let a = load_snapshot(&after, &state_dir).unwrap_or_else(|e| die(&e));
+            let cmp = compare_snapshots(&b, &a);
+            if let Some(out_path) = out {
+                write_html_file(&html::render_compare_html(&cmp, lang), &out_path, open);
+            }
+            if cli.json {
+                print_json(&cmp);
+            } else {
+                print!("{}", terminal::render_compare(&cmp, lang));
+            }
+        }
+        Some(Commands::Preset { action }) => {
+            handle_preset(action, &cfg, &state_dir, lang, cli.json);
         }
         None => {
             let combined = build_combined(&cfg, lang);
@@ -157,6 +263,96 @@ fn main() {
                 print!("{}", terminal::render_summary(&combined, lang));
             }
         }
+    }
+}
+
+fn handle_preset(
+    action: PresetCommands,
+    cfg: &ScanConfig,
+    state_dir: &Path,
+    lang: Lang,
+    as_json: bool,
+) {
+    match action {
+        PresetCommands::Init => match init_presets(state_dir) {
+            Ok((path, created)) => {
+                if as_json {
+                    print_json(&serde_json::json!({ "path": path, "created": created }));
+                } else if created {
+                    println!("Initialized presets file at {}", path.display());
+                } else {
+                    println!("Presets file already exists at {}", path.display());
+                }
+            }
+            Err(e) => die(&e),
+        },
+        PresetCommands::List => {
+            let presets = load_presets(state_dir).unwrap_or_else(|e| die(&e));
+            if as_json {
+                print_json(&presets);
+            } else {
+                print!("{}", terminal::render_preset_list(&presets, lang));
+            }
+        }
+        PresetCommands::Show { name } => {
+            let presets = load_presets(state_dir).unwrap_or_else(|e| die(&e));
+            let def = presets
+                .presets
+                .get(&name)
+                .unwrap_or_else(|| die(&format!("Unknown preset '{name}'")));
+            if as_json {
+                print_json(def);
+            } else {
+                print!("{}", terminal::render_preset_show(&name, def, lang));
+            }
+        }
+        PresetCommands::Apply { name, dry_run, yes } => {
+            if !dry_run && !yes {
+                let plan = plan_preset(cfg, state_dir, &name).unwrap_or_else(|e| die(&e));
+                print!("{}", terminal::render_preset_plan(&plan, false, lang));
+                if plan.changes.is_empty() {
+                    return;
+                }
+                if !confirm_apply(lang) {
+                    eprintln!("Aborted.");
+                    return;
+                }
+            }
+            let res = apply_preset(cfg, state_dir, &name, dry_run).unwrap_or_else(|e| die(&e));
+            if as_json {
+                print_json(&res);
+            } else {
+                print!("{}", terminal::render_preset_apply(&res, lang));
+            }
+        }
+        PresetCommands::Restore { backup_name } => {
+            match restore_backup(cfg, state_dir, backup_name.as_deref()) {
+                Ok(restored) => {
+                    if as_json {
+                        print_json(&serde_json::json!({ "restored_backup": restored }));
+                    } else {
+                        println!("Restored configuration from backup '{restored}'.");
+                    }
+                }
+                Err(e) => die(&e),
+            }
+        }
+    }
+}
+
+fn confirm_apply(lang: Lang) -> bool {
+    let prompt = if lang == Lang::Ja {
+        "上記の内容で設定を更新しますか？ (自動バックアップを作成します) [y/N]: "
+    } else {
+        "Apply these configuration changes? (Automatic backup will be created) [y/N]: "
+    };
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).is_ok() {
+        matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    } else {
+        false
     }
 }
 
@@ -179,24 +375,19 @@ fn build_combined(cfg: &ScanConfig, lang: Lang) -> CombinedReport {
 fn print_json<T: serde::Serialize>(val: &T) {
     match json::to_pretty_json(val) {
         Ok(s) => println!("{s}"),
-        Err(e) => {
-            eprintln!("JSON serialization error: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => die(&format!("JSON serialization error: {e}")),
     }
 }
 
-fn write_html_report(report: &CombinedReport, out_path: &Path, lang: Lang, open: bool) {
+fn write_html_file(html_doc: &str, out_path: &Path, open: bool) {
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
-            && let Err(e) = fs::create_dir_all(parent) {
-                eprintln!("Failed to create output directory: {e}");
-                std::process::exit(1);
-            }
-    let html_doc = html::render_html(report, lang);
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        die(&format!("Failed to create output directory: {e}"));
+    }
     if let Err(e) = fs::write(out_path, html_doc) {
-        eprintln!("Failed to write HTML report to {}: {e}", out_path.display());
-        std::process::exit(1);
+        die(&format!("Failed to write HTML report to {}: {e}", out_path.display()));
     }
     eprintln!("HTML report written to: {}", out_path.display());
 
@@ -220,4 +411,9 @@ fn open_in_browser(path: &Path) {
     {
         let _ = Command::new("xdg-open").arg(path).spawn();
     }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("Error: {msg}");
+    std::process::exit(1);
 }

@@ -1,5 +1,6 @@
-use crate::core::models::{CombinedReport, Lang, Severity};
+use crate::core::models::{CombinedReport, CompareReport, Lang, Severity};
 use crate::core::prescribe::fmt_num;
+use crate::render::terminal::fmt_signed;
 use std::fmt::Write;
 
 pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
@@ -45,14 +46,25 @@ pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
 
     let mut top_fixed_rows = String::new();
     for item in report.audit.items.iter().filter(|i| i.enabled).take(15) {
+        let mode_badge = match item.mcp_mode {
+            Some(m) => format!(r#" <span class="badge">{}</span>"#, m.label()),
+            None => String::new(),
+        };
+        let lazy_col = if item.lazy_potential_tokens > 0 {
+            format!("+{}", fmt_num(item.lazy_potential_tokens))
+        } else {
+            "-".to_string()
+        };
         let _ = writeln!(
             top_fixed_rows,
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"mono\">{}</td></tr>",
+            "<tr><td>{}</td><td>{}{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"mono\">{}</td></tr>",
             esc(item.agent.display_name()),
             esc(item.category.label(lang)),
+            mode_badge,
             esc(&item.name),
             fmt_num(item.chars),
             fmt_num(item.estimated_tokens),
+            lazy_col,
             esc(&item.path)
         );
     }
@@ -224,7 +236,7 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
     <div class="card">
       <div class="kpi-label">{k_fixed}</div>
       <div class="kpi-val">~{fixed_tok} tok</div>
-      <div class="kpi-sub">{active_items} active items ({fixed_chars} chars)</div>
+      <div class="kpi-sub">{active_items} active | Lazy potential: {lazy_pot_tok} tok</div>
     </div>
     <div class="card">
       <div class="kpi-label">{k_uncached}</div>
@@ -246,6 +258,10 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
   <section>
     <h2>{s_rx}</h2>
     {rx_cards}
+    <div class="rx-card" style="background:var(--bar-bg);">
+      <strong>{preset_tip_title}</strong>
+      <p class="rx-detail"><code>tokenlens preset apply dev --dry-run</code> / <code>tokenlens preset apply minimal --dry-run</code></p>
+    </div>
   </section>
 
   <section>
@@ -253,7 +269,7 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
     {fixed_bars_svg}
     <div class="table-wrap" style="margin-top:14px;">
       <table>
-        <thead><tr><th>Agent</th><th>Category</th><th>Name</th><th class="num">Chars</th><th class="num">Est. Tokens</th><th>Path</th></tr></thead>
+        <thead><tr><th>Agent</th><th>Category</th><th>Name</th><th class="num">Chars</th><th class="num">Fixed Tok</th><th class="num">Lazy Pot.</th><th>Path</th></tr></thead>
         <tbody>{top_fixed_rows}</tbody>
       </table>
     </div>
@@ -304,7 +320,12 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
         elapsed = report.total_elapsed_ms,
         fixed_tok = fmt_num(report.audit.total_estimated_tokens),
         active_items = report.audit.active_items,
-        fixed_chars = fmt_num(report.audit.total_chars),
+        lazy_pot_tok = fmt_num(report.audit.total_lazy_potential_tokens),
+        preset_tip_title = if is_ja {
+            "安全なプロファイル切替プレビュー（自動バックアップ・復元対応）"
+        } else {
+            "Preview Safe Profile Switching (with automatic backup & restore)"
+        },
         uncached_tok = fmt_num(report.profile.totals.uncached_input),
         cache_tok = fmt_num(report.profile.totals.cache_read),
         out_tok = fmt_num(report.profile.totals.output),
@@ -459,4 +480,143 @@ fn esc(s: &str) -> String {
         }
     }
     out
+}
+
+pub fn render_compare_html(cmp: &CompareReport, lang: Lang) -> String {
+    let is_ja = lang == Lang::Ja;
+    let title = if is_ja {
+        format!("TokenLens Before/After 比較 ({} → {})", cmp.before_label, cmp.after_label)
+    } else {
+        format!("TokenLens Comparison ({} → {})", cmp.before_label, cmp.after_label)
+    };
+
+    let mut cat_rows = String::new();
+    for c in &cmp.by_category {
+        let cls = if c.delta_tokens < 0 {
+            "good"
+        } else if c.delta_tokens > 0 {
+            "bad"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            cat_rows,
+            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num {cls}\">{}</td></tr>",
+            esc(&c.name),
+            fmt_num(c.before_tokens),
+            fmt_num(c.after_tokens),
+            esc(&fmt_signed(c.delta_tokens))
+        );
+    }
+
+    let mut item_rows = String::new();
+    for c in &cmp.changed_items {
+        let cls = if c.delta_tokens < 0 { "good" } else { "bad" };
+        let _ = writeln!(
+            item_rows,
+            "<tr><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num {cls}\">{}</td></tr>",
+            esc(&c.name),
+            fmt_num(c.before_tokens),
+            fmt_num(c.after_tokens),
+            esc(&fmt_signed(c.delta_tokens))
+        );
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="{html_lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+:root {{
+  --bg: #f6f8fa; --card: #ffffff; --fg: #1f2328; --muted: #59636e;
+  --border: #d0d7de; --good: #1a7f37; --bad: #cf222e;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0d1117; --card: #161b22; --fg: #e6edf3; --muted: #8b949e;
+    --border: #30363d; --good: #3fb950; --bad: #ff7b72;
+  }}
+}}
+body {{ margin: 0; padding: 24px; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", sans-serif; }}
+.wrap {{ max-width: 1020px; margin: 0 auto; }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin: 18px 0; }}
+.card, section {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }}
+.kpi-label {{ color: var(--muted); font-size: 0.82rem; }}
+.kpi-val {{ font-size: 1.45rem; font-weight: 700; margin-top: 4px; }}
+.kpi-sub {{ color: var(--muted); font-size: 0.82rem; margin-top: 4px; }}
+.good {{ color: var(--good); font-weight: 600; }}
+.bad {{ color: var(--bad); font-weight: 600; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
+th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }}
+td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+td.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>{title}</h1>
+  <div class="grid">
+    <div class="card">
+      <div class="kpi-label">{k_fixed}</div>
+      <div class="kpi-val {f_cls}">{f_delta} tok ({f_pct:+.1}%)</div>
+      <div class="kpi-sub">{f_b} → {f_a} tok</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">{k_hit}</div>
+      <div class="kpi-val {h_cls}">{h_delta:+.1} pt</div>
+      <div class="kpi-sub">{h_b:.1}% → {h_a:.1}%</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">{k_uncached}</div>
+      <div class="kpi-val {u_cls}">{u_delta} tok ({u_pct:+.1}%)</div>
+      <div class="kpi-sub">{u_b} → {u_a} tok</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">{k_exp}</div>
+      <div class="kpi-val {e_cls}">{e_delta}</div>
+      <div class="kpi-sub">{e_b} → {e_a} events</div>
+    </div>
+  </div>
+  <section>
+    <h2>{s_cat}</h2>
+    <table><thead><tr><th>Category</th><th class="num">Before</th><th class="num">After</th><th class="num">Delta</th></tr></thead><tbody>{cat_rows}</tbody></table>
+  </section>
+  <section>
+    <h2>{s_items}</h2>
+    <table><thead><tr><th>Item</th><th class="num">Before</th><th class="num">After</th><th class="num">Delta</th></tr></thead><tbody>{item_rows}</tbody></table>
+  </section>
+</div>
+</body>
+</html>
+"#,
+        html_lang = if is_ja { "ja" } else { "en" },
+        title = esc(&title),
+        k_fixed = if is_ja { "毎ターン確定固定費" } else { "Per-Turn Fixed Cost" },
+        f_cls = if cmp.fixed_tokens.delta <= 0 { "good" } else { "bad" },
+        f_delta = esc(&fmt_signed(cmp.fixed_tokens.delta)),
+        f_pct = cmp.fixed_tokens.delta_pct,
+        f_b = fmt_num(cmp.fixed_tokens.before.max(0) as u64),
+        f_a = fmt_num(cmp.fixed_tokens.after.max(0) as u64),
+        k_hit = if is_ja { "キャッシュヒット率" } else { "Cache Hit Rate" },
+        h_cls = if cmp.cache_hit_rate_delta_pts >= 0.0 { "good" } else { "bad" },
+        h_delta = cmp.cache_hit_rate_delta_pts,
+        h_b = cmp.cache_hit_rate_before,
+        h_a = cmp.cache_hit_rate_after,
+        k_uncached = if is_ja { "新規入力トークン" } else { "Uncached Input" },
+        u_cls = if cmp.uncached_input.delta <= 0 { "good" } else { "bad" },
+        u_delta = esc(&fmt_signed(cmp.uncached_input.delta)),
+        u_pct = cmp.uncached_input.delta_pct,
+        u_b = fmt_num(cmp.uncached_input.before.max(0) as u64),
+        u_a = fmt_num(cmp.uncached_input.after.max(0) as u64),
+        k_exp = if is_ja { "キャッシュ失効件数" } else { "Cache Expiries" },
+        e_cls = if cmp.cache_expiry_count.delta <= 0 { "good" } else { "bad" },
+        e_delta = esc(&fmt_signed(cmp.cache_expiry_count.delta)),
+        e_b = cmp.cache_expiry_count.before,
+        e_a = cmp.cache_expiry_count.after,
+        s_cat = if is_ja { "カテゴリ別固定費差分" } else { "Fixed-Cost Delta by Category" },
+        s_items = if is_ja { "増減アイテム一覧" } else { "Changed Items" },
+    )
 }

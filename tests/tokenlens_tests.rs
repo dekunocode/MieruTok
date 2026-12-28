@@ -3,10 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tokenlens::core::audit::run_audit;
-use tokenlens::core::models::{AgentKind, CombinedReport, CostCategory, Lang};
+use tokenlens::core::compare::compare_snapshots;
+use tokenlens::core::models::{AgentKind, CombinedReport, CostCategory, Lang, McpLoadMode};
 use tokenlens::core::prescribe::generate_prescriptions;
+use tokenlens::core::preset::{apply_preset, init_presets, mcp_stash_path, restore_backup};
 use tokenlens::core::profile::run_profile_at;
 use tokenlens::core::redact::{redact_path, redact_text};
+use tokenlens::core::snapshot::{load_snapshot, save_snapshot};
 use tokenlens::core::tokenizer::estimate_chars_and_tokens;
 use tokenlens::core::ScanConfig;
 use tokenlens::render::{html, json, terminal};
@@ -230,4 +233,278 @@ fn full_mock_audit_profile_cache_expiry_and_malformed_jsonl() {
 
     let json_str = json::to_pretty_json(&combined).unwrap();
     assert!(json_str.contains("\"total_recharged_tokens\": 24000"));
+}
+
+#[test]
+fn mcp_eager_vs_lazy_classification_and_stale_exclusion() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+
+    write_text(
+        &gemini_dir.join("config/mcp_config.json"),
+        r#"{
+  "mcpServers": {
+    "fastsh": {
+      "command": "fastsh",
+      "args": ["mcp"],
+      "tools": {
+        "run": { "eager": true },
+        "session": { "eager": true }
+      }
+    },
+    "browser-lazy": {
+      "command": "npx",
+      "args": ["browser-mcp"]
+    }
+  }
+}"#,
+    );
+
+    // Eager server schemas
+    write_text(
+        &gemini_dir.join("antigravity/mcp/fastsh/run.json"),
+        &format!(r#"{{"name":"run","desc":"{}"}}"#, "r".repeat(1200)),
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/fastsh/session.json"),
+        &format!(r#"{{"name":"session","desc":"{}"}}"#, "s".repeat(1200)),
+    );
+    // Lazy server schemas (large JSONs, but only tool names injected per turn)
+    write_text(
+        &gemini_dir.join("antigravity/mcp/browser-lazy/click.json"),
+        &format!(r#"{{"name":"click","desc":"{}"}}"#, "c".repeat(4000)),
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/browser-lazy/navigate.json"),
+        &format!(r#"{{"name":"navigate","desc":"{}"}}"#, "n".repeat(4000)),
+    );
+    // Stale historical cache dir not in mcp_config.json
+    write_text(
+        &gemini_dir.join("antigravity/mcp/old-unused/tool.json"),
+        &format!(r#"{{"name":"tool","desc":"{}"}}"#, "o".repeat(6000)),
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        redact: true,
+        days: 14,
+    };
+
+    let audit = run_audit(&cfg);
+    let fastsh = audit.items.iter().find(|i| i.name == "fastsh").unwrap();
+    let lazy = audit.items.iter().find(|i| i.name == "browser-lazy").unwrap();
+    let stale = audit.items.iter().find(|i| i.name == "old-unused").unwrap();
+
+    assert!(fastsh.enabled);
+    assert_eq!(fastsh.mcp_mode, Some(McpLoadMode::Eager));
+    assert!(fastsh.estimated_tokens >= 500);
+    assert_eq!(fastsh.lazy_potential_tokens, 0);
+
+    assert!(lazy.enabled);
+    assert_eq!(lazy.mcp_mode, Some(McpLoadMode::Lazy));
+    assert!(lazy.estimated_tokens < 30, "lazy catalog should be tiny, got {}", lazy.estimated_tokens);
+    assert!(lazy.lazy_potential_tokens >= 1800, "lazy potential should capture full schemas");
+
+    assert!(!stale.enabled, "stale unconfigured MCP cache should be marked disabled");
+    assert_eq!(audit.disabled_items, 1);
+    assert!(audit.eager_mcp_tokens >= 500);
+    assert!(audit.lazy_mcp_catalog_tokens > 0 && audit.lazy_mcp_catalog_tokens < 30);
+    assert!(audit.total_lazy_potential_tokens >= 1800);
+}
+
+#[test]
+fn preset_dry_run_apply_and_restore_roundtrip_exact_match() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let state_dir = root.join("state");
+
+    let original_config = r#"{
+  "plugins": {
+    "cloudflare": {
+      "installProvenance": {
+        "installedAt": "2026-11-28T10:21:13Z"
+      },
+      "installedFrom": {
+        "id": "partner/cloudflare",
+        "version": "1.0.0"
+      }
+    },
+    "local-fast-ops": {
+      "enabled": true
+    },
+    "no-custom-agents-guard": {
+      "enabled": true
+    },
+    "quota-saver": {
+      "enabled": true
+    }
+  },
+  "userSettings": {
+    "theme": "dark"
+  }
+}"#;
+    let original_mcp = r#"{
+  "mcpServers": {
+    "fastsh": {
+      "command": "fastsh",
+      "args": ["mcp"],
+      "tools": { "run": { "eager": true } }
+    },
+    "chrome-profile": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"]
+    }
+  }
+}"#;
+
+    let cfg_path = gemini_dir.join("config/config.json");
+    let mcp_path = gemini_dir.join("config/mcp_config.json");
+    write_text(&cfg_path, original_config);
+    write_text(&mcp_path, original_mcp);
+    write_text(
+        &gemini_dir.join("config/plugins/cloudflare/skills/cf/SKILL.md"),
+        "---\nname: cf\ndescription: Cloudflare worker helper skill.\n---\nBody\n",
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/chrome-profile/click.json"),
+        &format!(r#"{{"name":"click","desc":"{}"}}"#, "x".repeat(4000)),
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        redact: true,
+        days: 14,
+    };
+
+    let (presets_path, created) = init_presets(&state_dir).unwrap();
+    assert!(created && presets_path.is_file());
+
+    // 1. Dry-run must NOT modify any config file
+    let dry = apply_preset(&cfg, &state_dir, "minimal", true).unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.applied_changes, 0);
+    assert!(dry.plan.changes.iter().any(|c| c.kind == "plugin" && c.name == "cloudflare" && !c.after_enabled));
+    assert!(dry.plan.changes.iter().any(|c| c.kind == "mcp" && c.name == "chrome-profile" && !c.after_enabled));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original_config);
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), original_mcp);
+
+    // 2. Real apply on mock dir: non-destructive config.json + lossless mcp-stash.json
+    let applied = apply_preset(&cfg, &state_dir, "minimal", false).unwrap();
+    assert!(!applied.dry_run);
+    assert!(applied.initial_backup_created);
+    assert_eq!(applied.applied_changes, 2);
+
+    let patched_cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(patched_cfg["plugins"]["cloudflare"]["enabled"], false);
+    // Existing metadata preserved!
+    assert_eq!(
+        patched_cfg["plugins"]["cloudflare"]["installedFrom"]["id"],
+        "partner/cloudflare"
+    );
+    assert_eq!(patched_cfg["userSettings"]["theme"], "dark");
+
+    let patched_mcp: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert!(patched_mcp["mcpServers"].get("fastsh").is_some());
+    assert!(patched_mcp["mcpServers"].get("chrome-profile").is_none());
+
+    let stashed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(mcp_stash_path(&state_dir)).unwrap()).unwrap();
+    assert_eq!(stashed["mcpServers"]["chrome-profile"]["command"], "npx");
+
+    // 3. Apply "full" re-enables plugin and un-stashes MCP
+    let full = apply_preset(&cfg, &state_dir, "full", false).unwrap();
+    assert_eq!(full.applied_changes, 2);
+    let restored_mcp_via_full: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert!(restored_mcp_via_full["mcpServers"].get("chrome-profile").is_some());
+
+    // 4. Restore backup-initial -> byte-for-byte identical to original
+    let restored_name = restore_backup(&cfg, &state_dir, Some("backup-initial")).unwrap();
+    assert_eq!(restored_name, "backup-initial");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original_config);
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), original_mcp);
+}
+
+#[test]
+fn snapshot_and_compare_diff_report() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let state_dir = root.join("state");
+
+    write_text(&gemini_dir.join("GEMINI.md"), &"Rule text.\n".repeat(100));
+    write_text(
+        &gemini_dir.join("config/config.json"),
+        r#"{"plugins":{"extra":{"enabled":true}}}"#,
+    );
+    write_text(
+        &gemini_dir.join("config/plugins/extra/rules/extra.md"),
+        &"Extra heavy rule.\n".repeat(80),
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir.clone()),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        redact: true,
+        days: 14,
+    };
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap();
+    let before_report = CombinedReport {
+        generated_at: now,
+        days: 14,
+        redacted: true,
+        audit: run_audit(&cfg),
+        profile: run_profile_at(&cfg, now),
+        prescriptions: Vec::new(),
+        total_elapsed_ms: 1,
+    };
+    save_snapshot(&before_report, Some("before"), &state_dir).unwrap();
+
+    // Disable extra plugin and take "after" snapshot
+    write_text(
+        &gemini_dir.join("config/config.json"),
+        r#"{"plugins":{"extra":{"enabled":false}}}"#,
+    );
+    let after_report = CombinedReport {
+        generated_at: now,
+        days: 14,
+        redacted: true,
+        audit: run_audit(&cfg),
+        profile: run_profile_at(&cfg, now),
+        prescriptions: Vec::new(),
+        total_elapsed_ms: 1,
+    };
+    save_snapshot(&after_report, Some("after"), &state_dir).unwrap();
+
+    let s_before = load_snapshot("before", &state_dir).unwrap();
+    let s_after = load_snapshot("after", &state_dir).unwrap();
+    let cmp = compare_snapshots(&s_before, &s_after);
+
+    assert!(cmp.fixed_tokens.delta < 0, "disabling extra plugin should reduce fixed tokens");
+    assert!(!cmp.changed_items.is_empty());
+
+    let term = terminal::render_compare(&cmp, Lang::Ja);
+    assert!(term.contains("Before/After 比較"));
+    let diff_html = html::render_compare_html(&cmp, Lang::Ja);
+    assert!(diff_html.contains("<!DOCTYPE html>"));
+    assert!(!diff_html.contains("http://") && !diff_html.contains("https://"));
 }

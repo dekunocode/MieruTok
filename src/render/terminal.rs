@@ -1,5 +1,8 @@
-use crate::core::models::{AuditReport, CombinedReport, Lang, ProfileReport};
+use crate::core::models::{
+    AuditReport, CombinedReport, CompareReport, Lang, PresetApplyResult, PresetPlan, ProfileReport,
+};
 use crate::core::prescribe::fmt_num;
+use crate::core::preset::{PresetDef, PresetsFile};
 use std::fmt::Write;
 
 pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
@@ -9,22 +12,36 @@ pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
             let _ = writeln!(out, "=== TokenLens 固定費レントゲン (Audit) ===");
             let _ = writeln!(
                 out,
-                "有効アイテム: {} 件 (無効: {} 件) | 合計: {} 文字 / 推定 {} tok/ターン\n",
+                "有効アイテム: {} 件 (無効/旧キャッシュ: {} 件) | 毎ターン確定固定費: {} 文字 / 推定 {} tok/ターン",
                 report.active_items,
                 report.disabled_items,
                 fmt_num(report.total_chars),
                 fmt_num(report.total_estimated_tokens)
+            );
+            let _ = writeln!(
+                out,
+                "MCP内訳: Eager常駐 {} tok | Lazy一覧 {} tok | Lazy展開ポテンシャル(呼び出し時): {} tok\n",
+                fmt_num(report.eager_mcp_tokens),
+                fmt_num(report.lazy_mcp_catalog_tokens),
+                fmt_num(report.total_lazy_potential_tokens)
             );
         }
         Lang::En => {
             let _ = writeln!(out, "=== TokenLens Fixed-Cost X-Ray (Audit) ===");
             let _ = writeln!(
                 out,
-                "Active items: {} (disabled: {}) | Total: {} chars / ~{} tok/turn\n",
+                "Active items: {} (disabled/stale: {}) | Per-turn fixed cost: {} chars / ~{} tok/turn",
                 report.active_items,
                 report.disabled_items,
                 fmt_num(report.total_chars),
                 fmt_num(report.total_estimated_tokens)
+            );
+            let _ = writeln!(
+                out,
+                "MCP split: Eager {} tok | Lazy catalog {} tok | Lazy expansion potential (on-demand): {} tok\n",
+                fmt_num(report.eager_mcp_tokens),
+                fmt_num(report.lazy_mcp_catalog_tokens),
+                fmt_num(report.total_lazy_potential_tokens)
             );
         }
     }
@@ -107,14 +124,22 @@ pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
         }
     );
     for (idx, item) in report.items.iter().filter(|i| i.enabled).take(15).enumerate() {
+        let mode_suffix = match item.mcp_mode {
+            Some(m) if item.lazy_potential_tokens > 0 => {
+                format!(" ({}, lazy +{} tok)", m.label(), fmt_num(item.lazy_potential_tokens))
+            }
+            Some(m) => format!(" ({})", m.label()),
+            None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "  {:>2}. [{:<11} {:<6}] {:<26} {:>7} tok  {}",
+            "  {:>2}. [{:<11} {:<6}] {:<24} {:>7} tok{}  {}",
             idx + 1,
             item.agent.display_name(),
             item.category.label(lang),
-            truncate(&item.name, 26),
+            truncate(&item.name, 24),
             fmt_num(item.estimated_tokens),
+            mode_suffix,
             item.path
         );
     }
@@ -300,9 +325,10 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
             );
             let _ = writeln!(
                 out,
-                "固定費: 推定 {} tok/ターン ({} 件) | 実測: 新規 {} / キャッシュ {} / 出力 {} (キャッシュ率 {:.1}%)",
+                "確定固定費: 推定 {} tok/ターン ({} 件, Lazy展開候補 {} tok) | 実測: 新規 {} / キャッシュ {} / 出力 {} (キャッシュ率 {:.1}%)",
                 fmt_num(report.audit.total_estimated_tokens),
                 report.audit.active_items,
+                fmt_num(report.audit.total_lazy_potential_tokens),
                 fmt_num(report.profile.totals.uncached_input),
                 fmt_num(report.profile.totals.cache_read),
                 fmt_num(report.profile.totals.output),
@@ -325,9 +351,10 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
             );
             let _ = writeln!(
                 out,
-                "Fixed cost: ~{} tok/turn ({} items) | Usage: uncached {} / cache {} / out {} (hit {:.1}%)",
+                "Fixed cost: ~{} tok/turn ({} items, lazy potential {} tok) | Usage: uncached {} / cache {} / out {} (hit {:.1}%)",
                 fmt_num(report.audit.total_estimated_tokens),
                 report.audit.active_items,
+                fmt_num(report.audit.total_lazy_potential_tokens),
                 fmt_num(report.profile.totals.uncached_input),
                 fmt_num(report.profile.totals.cache_read),
                 fmt_num(report.profile.totals.output),
@@ -398,7 +425,331 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
         }
     }
 
+    let _ = writeln!(
+        out,
+        "\n{}",
+        if lang == Lang::Ja {
+            "ヒント: `tokenlens preset apply dev --dry-run` / `minimal --dry-run` でプロファイル切替の削減見込を安全にプレビューできます。"
+        } else {
+            "Tip: Preview safe profile switching with `tokenlens preset apply dev --dry-run` or `minimal --dry-run`."
+        }
+    );
+
     out
+}
+
+pub fn render_compare(cmp: &CompareReport, lang: Lang) -> String {
+    let mut out = String::new();
+    match lang {
+        Lang::Ja => {
+            let _ = writeln!(
+                out,
+                "=== TokenLens Before/After 比較 ({} -> {}) ===",
+                cmp.before_label, cmp.after_label
+            );
+            let _ = writeln!(
+                out,
+                "毎ターン確定固定費: {} -> {} tok ({}, {:+.1}%)",
+                fmt_num(cmp.fixed_tokens.before.max(0) as u64),
+                fmt_num(cmp.fixed_tokens.after.max(0) as u64),
+                fmt_signed(cmp.fixed_tokens.delta),
+                cmp.fixed_tokens.delta_pct
+            );
+            let _ = writeln!(
+                out,
+                "Lazy展開ポテンシャル: {} -> {} tok ({}, {:+.1}%)",
+                fmt_num(cmp.lazy_potential_tokens.before.max(0) as u64),
+                fmt_num(cmp.lazy_potential_tokens.after.max(0) as u64),
+                fmt_signed(cmp.lazy_potential_tokens.delta),
+                cmp.lazy_potential_tokens.delta_pct
+            );
+            let _ = writeln!(
+                out,
+                "新規入力(非キャッシュ): {} -> {} tok ({}, {:+.1}%)",
+                fmt_num(cmp.uncached_input.before.max(0) as u64),
+                fmt_num(cmp.uncached_input.after.max(0) as u64),
+                fmt_signed(cmp.uncached_input.delta),
+                cmp.uncached_input.delta_pct
+            );
+            let _ = writeln!(
+                out,
+                "キャッシュヒット率: {:.1}% -> {:.1}% ({:+.1} pt)",
+                cmp.cache_hit_rate_before,
+                cmp.cache_hit_rate_after,
+                cmp.cache_hit_rate_delta_pts
+            );
+            let _ = writeln!(
+                out,
+                "キャッシュ失効: {} -> {} 件 (再課金: {} -> {} tok, {})\n",
+                cmp.cache_expiry_count.before,
+                cmp.cache_expiry_count.after,
+                fmt_num(cmp.recharged_tokens.before.max(0) as u64),
+                fmt_num(cmp.recharged_tokens.after.max(0) as u64),
+                fmt_signed(cmp.recharged_tokens.delta)
+            );
+        }
+        Lang::En => {
+            let _ = writeln!(
+                out,
+                "=== TokenLens Before/After Comparison ({} -> {}) ===",
+                cmp.before_label, cmp.after_label
+            );
+            let _ = writeln!(
+                out,
+                "Per-turn fixed cost: {} -> {} tok ({}, {:+.1}%)",
+                fmt_num(cmp.fixed_tokens.before.max(0) as u64),
+                fmt_num(cmp.fixed_tokens.after.max(0) as u64),
+                fmt_signed(cmp.fixed_tokens.delta),
+                cmp.fixed_tokens.delta_pct
+            );
+            let _ = writeln!(
+                out,
+                "Lazy potential: {} -> {} tok ({}, {:+.1}%)",
+                fmt_num(cmp.lazy_potential_tokens.before.max(0) as u64),
+                fmt_num(cmp.lazy_potential_tokens.after.max(0) as u64),
+                fmt_signed(cmp.lazy_potential_tokens.delta),
+                cmp.lazy_potential_tokens.delta_pct
+            );
+            let _ = writeln!(
+                out,
+                "Uncached input: {} -> {} tok ({}, {:+.1}%)",
+                fmt_num(cmp.uncached_input.before.max(0) as u64),
+                fmt_num(cmp.uncached_input.after.max(0) as u64),
+                fmt_signed(cmp.uncached_input.delta),
+                cmp.uncached_input.delta_pct
+            );
+            let _ = writeln!(
+                out,
+                "Cache hit rate: {:.1}% -> {:.1}% ({:+.1} pt)",
+                cmp.cache_hit_rate_before,
+                cmp.cache_hit_rate_after,
+                cmp.cache_hit_rate_delta_pts
+            );
+            let _ = writeln!(
+                out,
+                "Cache expiries: {} -> {} (re-billed: {} -> {} tok, {})\n",
+                cmp.cache_expiry_count.before,
+                cmp.cache_expiry_count.after,
+                fmt_num(cmp.recharged_tokens.before.max(0) as u64),
+                fmt_num(cmp.recharged_tokens.after.max(0) as u64),
+                fmt_signed(cmp.recharged_tokens.delta)
+            );
+        }
+    }
+
+    if !cmp.by_category.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            if lang == Lang::Ja {
+                "[カテゴリ別固定費差分]"
+            } else {
+                "[Fixed-Cost Delta by Category]"
+            }
+        );
+        for c in &cmp.by_category {
+            let _ = writeln!(
+                out,
+                "  {:<22} {:>8} -> {:>8} tok ({})",
+                c.name,
+                fmt_num(c.before_tokens),
+                fmt_num(c.after_tokens),
+                fmt_signed(c.delta_tokens)
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    if !cmp.changed_items.is_empty() {
+        let _ = writeln!(
+            out,
+            "{}",
+            if lang == Lang::Ja {
+                "[増減アイテム TOP 10]"
+            } else {
+                "[Top 10 Changed Items]"
+            }
+        );
+        for c in cmp.changed_items.iter().take(10) {
+            let _ = writeln!(
+                out,
+                "  {:<46} {:>7} -> {:>7} tok ({})",
+                truncate(&c.name, 46),
+                fmt_num(c.before_tokens),
+                fmt_num(c.after_tokens),
+                fmt_signed(c.delta_tokens)
+            );
+        }
+    }
+
+    out
+}
+
+pub fn render_preset_list(presets: &PresetsFile, lang: Lang) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        if lang == Lang::Ja {
+            "=== TokenLens プリセット一覧 ==="
+        } else {
+            "=== TokenLens Presets ==="
+        }
+    );
+    for (name, def) in &presets.presets {
+        let detail = if def.enable_all {
+            "ALL plugins & MCPs".to_string()
+        } else {
+            format!("{} plugins, {} MCPs", def.plugins.len(), def.mcps.len())
+        };
+        let _ = writeln!(out, "  {:<10} [{}]  {}", name, detail, def.description);
+    }
+    out
+}
+
+pub fn render_preset_show(name: &str, def: &PresetDef, lang: Lang) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== Preset: {name} ===");
+    let _ = writeln!(out, "{}\n", def.description);
+    if def.enable_all {
+        let _ = writeln!(
+            out,
+            "{}",
+            if lang == Lang::Ja {
+                "モード: すべてのプラグイン・退避済み MCP を有効化 (enable_all = true)"
+            } else {
+                "Mode: Enable all installed plugins and stashed MCP servers (enable_all = true)"
+            }
+        );
+    } else {
+        let _ = writeln!(out, "Plugins ON: {}", def.plugins.join(", "));
+        let _ = writeln!(out, "MCPs ON:    {}", def.mcps.join(", "));
+    }
+    out
+}
+
+pub fn render_preset_plan(plan: &PresetPlan, dry_run: bool, lang: Lang) -> String {
+    let mut out = String::new();
+    let tag = if dry_run { " [DRY-RUN]" } else { "" };
+    match lang {
+        Lang::Ja => {
+            let _ = writeln!(
+                out,
+                "=== TokenLens プリセット切替計画: {}{} ===",
+                plan.preset_name, tag
+            );
+            let _ = writeln!(out, "{}", plan.description);
+            let _ = writeln!(
+                out,
+                "変更対象: {} 件 | 毎ターン確定固定費: {} -> {} tok ({} tok) | Lazy展開ポテンシャル増減: {} tok\n",
+                plan.changes.len(),
+                fmt_num(plan.current_fixed_tokens),
+                fmt_num(plan.projected_fixed_tokens),
+                fmt_signed(plan.estimated_fixed_delta),
+                fmt_signed(plan.estimated_lazy_delta)
+            );
+        }
+        Lang::En => {
+            let _ = writeln!(
+                out,
+                "=== TokenLens Preset Plan: {}{} ===",
+                plan.preset_name, tag
+            );
+            let _ = writeln!(out, "{}", plan.description);
+            let _ = writeln!(
+                out,
+                "Changes: {} | Per-turn fixed cost: {} -> {} tok ({} tok) | Lazy potential delta: {} tok\n",
+                plan.changes.len(),
+                fmt_num(plan.current_fixed_tokens),
+                fmt_num(plan.projected_fixed_tokens),
+                fmt_signed(plan.estimated_fixed_delta),
+                fmt_signed(plan.estimated_lazy_delta)
+            );
+        }
+    }
+
+    if plan.changes.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}",
+            if lang == Lang::Ja {
+                "現在の構成はすでにこのプリセットと一致しています（変更なし）。"
+            } else {
+                "Current configuration already matches this preset (no changes)."
+            }
+        );
+    } else {
+        for c in &plan.changes {
+            let arrow = if c.after_enabled { "OFF -> ON " } else { "ON  -> OFF" };
+            let lazy_note = if c.estimated_lazy_delta != 0 {
+                format!(", lazy {} tok", fmt_signed(c.estimated_lazy_delta))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  [{:<6}] {:<26} {}  (fixed {} tok{})",
+                c.kind,
+                c.name,
+                arrow,
+                fmt_signed(c.estimated_fixed_delta),
+                lazy_note
+            );
+        }
+    }
+
+    if dry_run && !plan.changes.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if lang == Lang::Ja {
+                "※ --dry-run のため設定ファイルは一切変更されていません。"
+            } else {
+                "Note: --dry-run active; no configuration files were modified."
+            }
+        );
+    }
+    out
+}
+
+pub fn render_preset_apply(res: &PresetApplyResult, lang: Lang) -> String {
+    let mut out = render_preset_plan(&res.plan, res.dry_run, lang);
+    if !res.dry_run && res.applied_changes > 0 {
+        let _ = writeln!(out);
+        if res.initial_backup_created {
+            let _ = writeln!(
+                out,
+                "{}",
+                if lang == Lang::Ja {
+                    "初回バックアップ `backup-initial` を自動作成しました。"
+                } else {
+                    "Created initial backup `backup-initial`."
+                }
+            );
+        }
+        if let Some(b) = &res.backup_name {
+            let _ = writeln!(
+                out,
+                "{}",
+                if lang == Lang::Ja {
+                    format!("適用完了 ({} 件変更)。復元するには: `tokenlens preset restore {b}`", res.applied_changes)
+                } else {
+                    format!("Applied {} changes. Restore anytime with: `tokenlens preset restore {b}`", res.applied_changes)
+                }
+            );
+        }
+    }
+    out
+}
+
+pub fn fmt_signed(n: i64) -> String {
+    if n > 0 {
+        format!("+{}", fmt_num(n as u64))
+    } else if n < 0 {
+        format!("-{}", fmt_num(n.unsigned_abs()))
+    } else {
+        "0".to_string()
+    }
 }
 
 fn bar(val: u64, total: u64, width: usize) -> String {

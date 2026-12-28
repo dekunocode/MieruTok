@@ -58,6 +58,24 @@ pub enum Lang {
     En,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpLoadMode {
+    Eager,
+    Lazy,
+    Mixed,
+}
+
+impl McpLoadMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            McpLoadMode::Eager => "eager",
+            McpLoadMode::Lazy => "lazy",
+            McpLoadMode::Mixed => "mixed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixedCostItem {
     pub agent: AgentKind,
@@ -68,6 +86,12 @@ pub struct FixedCostItem {
     pub chars: u64,
     pub estimated_tokens: u64,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_mode: Option<McpLoadMode>,
+    #[serde(default)]
+    pub lazy_potential_chars: u64,
+    #[serde(default)]
+    pub lazy_potential_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +106,14 @@ pub struct GroupCostSummary {
 pub struct AuditReport {
     pub total_chars: u64,
     pub total_estimated_tokens: u64,
+    #[serde(default)]
+    pub eager_mcp_tokens: u64,
+    #[serde(default)]
+    pub lazy_mcp_catalog_tokens: u64,
+    #[serde(default)]
+    pub total_lazy_potential_chars: u64,
+    #[serde(default)]
+    pub total_lazy_potential_tokens: u64,
     pub active_items: usize,
     pub disabled_items: usize,
     pub by_agent: Vec<GroupCostSummary>,
@@ -241,4 +273,100 @@ pub struct CombinedReport {
     pub profile: ProfileReport,
     pub prescriptions: Vec<Prescription>,
     pub total_elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    pub days: u32,
+    pub redacted: bool,
+    pub audit: AuditReport,
+    pub profile: ProfileReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricDelta {
+    pub before: i64,
+    pub after: i64,
+    pub delta: i64,
+    pub delta_pct: f64,
+}
+
+impl MetricDelta {
+    pub fn from_u64(before: u64, after: u64) -> Self {
+        let b = before as i64;
+        let a = after as i64;
+        let delta = a - b;
+        let delta_pct = if before == 0 {
+            if after == 0 { 0.0 } else { 100.0 }
+        } else {
+            (delta as f64 / before as f64) * 100.0
+        };
+        Self {
+            before: b,
+            after: a,
+            delta,
+            delta_pct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryDelta {
+    pub name: String,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub delta_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompareReport {
+    pub before_label: String,
+    pub after_label: String,
+    pub before_at: DateTime<Utc>,
+    pub after_at: DateTime<Utc>,
+    pub fixed_tokens: MetricDelta,
+    pub lazy_potential_tokens: MetricDelta,
+    pub uncached_input: MetricDelta,
+    pub cache_read: MetricDelta,
+    pub output_tokens: MetricDelta,
+    pub cache_hit_rate_before: f64,
+    pub cache_hit_rate_after: f64,
+    pub cache_hit_rate_delta_pts: f64,
+    pub cache_expiry_count: MetricDelta,
+    pub recharged_tokens: MetricDelta,
+    pub by_category: Vec<CategoryDelta>,
+    pub changed_items: Vec<CategoryDelta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetChange {
+    pub kind: String,
+    pub name: String,
+    pub before_enabled: bool,
+    pub after_enabled: bool,
+    pub estimated_fixed_delta: i64,
+    pub estimated_lazy_delta: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetPlan {
+    pub preset_name: String,
+    pub description: String,
+    pub changes: Vec<PresetChange>,
+    pub estimated_fixed_delta: i64,
+    pub estimated_lazy_delta: i64,
+    pub current_fixed_tokens: u64,
+    pub projected_fixed_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetApplyResult {
+    pub preset_name: String,
+    pub dry_run: bool,
+    pub applied_changes: usize,
+    pub backup_name: Option<String>,
+    pub initial_backup_created: bool,
+    pub plan: PresetPlan,
 }

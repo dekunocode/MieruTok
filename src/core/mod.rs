@@ -1,8 +1,11 @@
 pub mod audit;
+pub mod compare;
 pub mod models;
 pub mod prescribe;
+pub mod preset;
 pub mod profile;
 pub mod redact;
+pub mod snapshot;
 pub mod tokenizer;
 
 use std::path::PathBuf;
@@ -47,4 +50,12 @@ impl ScanConfig {
             days,
         }
     }
+}
+
+/// Resolves the default TokenLens state directory (~/.config/tokenlens or OS config dir).
+pub fn default_state_dir() -> PathBuf {
+    dirs::home_dir()
+        .map(|h| h.join(".config").join("tokenlens"))
+        .or_else(|| dirs::config_dir().map(|c| c.join("tokenlens")))
+        .unwrap_or_else(|| PathBuf::from(".tokenlens"))
 }
