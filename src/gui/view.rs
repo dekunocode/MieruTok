@@ -2,14 +2,20 @@ use crate::gui::search_input::{SearchInput, SearchInputEvent};
 use crate::gui::tabs;
 use crate::gui::theme::{Theme, ThemeMode};
 use gpui::{App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use mierutok::core::compare::compare_snapshots;
+use mierutok::core::models::{AgentKind, CombinedReport, CompareReport, CostCategory, Lang, PresetPlan};
+use mierutok::core::preset::{PresetsFile, apply_preset, list_backups, load_presets, plan_preset, restore_backup};
+use mierutok::core::redact::redact_path;
+use mierutok::core::settings::{GuiSettings, load_gui_settings, save_gui_settings};
+use mierutok::core::snapshot::{SnapshotMeta, list_snapshots, load_snapshot, save_snapshot};
+use mierutok::core::{ScanConfig, build_combined_report, default_state_dir};
+use mierutok::render::html;
+use mierutok::updater::{
+    self, CURRENT_VERSION, CheckOutcome, UpdateError, UpdateInfo, current_epoch_secs,
+    should_auto_check,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tokenlens::core::compare::compare_snapshots;
-use tokenlens::core::models::{AgentKind, CombinedReport, CompareReport, CostCategory, Lang, PresetPlan};
-use tokenlens::core::preset::{PresetsFile, apply_preset, list_backups, load_presets, plan_preset, restore_backup};
-use tokenlens::core::snapshot::{SnapshotMeta, list_snapshots, load_snapshot, save_snapshot};
-use tokenlens::core::{ScanConfig, build_combined_report, default_state_dir};
-use tokenlens::render::html;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -49,7 +55,7 @@ struct ScanBundle {
     after_label: Option<String>,
 }
 
-pub struct TokenLensView {
+pub struct MieruTokView {
     pub tab: ActiveTab,
     pub lang: Lang,
     pub theme_mode: ThemeMode,
@@ -57,11 +63,17 @@ pub struct TokenLensView {
     pub redact: bool,
     pub days: u32,
     pub state_dir: PathBuf,
+    pub settings: GuiSettings,
 
     // Async state flags
     pub is_loading: bool,
     pub is_busy_action: bool,
     pub is_dialog_open: bool,
+    pub is_checking_updates: bool,
+
+    // Update checker state
+    pub available_update: Option<UpdateInfo>,
+    pub update_status: Option<String>,
 
     // Loaded domain data
     pub report: Option<CombinedReport>,
@@ -90,12 +102,15 @@ pub struct TokenLensView {
     toast_seq: u64,
 }
 
-impl TokenLensView {
+impl MieruTokView {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme_mode = ThemeMode::Dark;
         let theme = Theme::for_mode(theme_mode);
         let lang = Lang::Ja;
-        let state_dir = default_state_dir();
+        let state_dir = std::env::var_os("MIERUTOK_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_state_dir);
+        let settings = load_gui_settings(&state_dir);
 
         let search_input = cx.new(|cx| {
             SearchInput::new(
@@ -137,9 +152,13 @@ impl TokenLensView {
             redact: true,
             days: 14,
             state_dir,
+            settings,
             is_loading: false,
             is_busy_action: false,
             is_dialog_open: false,
+            is_checking_updates: false,
+            available_update: None,
+            update_status: None,
             report: None,
             presets: PresetsFile::built_in(),
             selected_preset: "minimal".to_string(),
@@ -162,7 +181,150 @@ impl TokenLensView {
             toast_seq: 0,
         };
         view.start_scan(cx);
+        view.maybe_auto_check_updates(cx);
         view
+    }
+
+    pub fn maybe_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        let now = current_epoch_secs();
+        if should_auto_check(
+            self.settings.auto_check_updates,
+            self.settings.last_update_check_epoch,
+            now,
+        ) {
+            self.run_update_check(false, cx);
+        }
+    }
+
+    pub fn check_updates_manual(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() || self.is_checking_updates {
+            return;
+        }
+        self.run_update_check(true, cx);
+    }
+
+    fn run_update_check(&mut self, is_manual: bool, cx: &mut Context<Self>) {
+        if self.is_checking_updates {
+            return;
+        }
+        self.is_checking_updates = true;
+        if is_manual {
+            self.update_status = Some(if self.lang == Lang::Ja {
+                "更新を確認中...".to_string()
+            } else {
+                "Checking for updates...".to_string()
+            });
+        }
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded::<Result<CheckOutcome, UpdateError>>(1);
+        let _ = std::thread::Builder::new()
+            .name("mierutok-updater".into())
+            .spawn(move || {
+                let res = updater::check_latest_release();
+                let _ = tx.send_blocking(res);
+            });
+
+        cx.spawn(async move |this, cx| {
+            let received = rx.recv().await;
+            let _ = this.update(cx, |view, cx| {
+                view.is_checking_updates = false;
+                let now = current_epoch_secs();
+                view.settings.last_update_check_epoch = now;
+                let _ = save_gui_settings(&view.state_dir, &view.settings);
+
+                let is_ja = view.lang == Lang::Ja;
+                match received {
+                    Ok(Ok(CheckOutcome::UpdateAvailable(info))) => {
+                        let ver = info.version.clone();
+                        view.available_update = Some(info);
+                        let msg = if is_ja {
+                            format!("新しいバージョン v{ver} が利用可能です")
+                        } else {
+                            format!("New version v{ver} is available")
+                        };
+                        view.update_status = Some(msg.clone());
+                        if is_manual {
+                            view.set_toast(msg, false, cx);
+                        }
+                    }
+                    Ok(Ok(CheckOutcome::UpToDate)) => {
+                        if is_manual {
+                            let msg = if is_ja {
+                                format!("最新バージョンです (v{CURRENT_VERSION})")
+                            } else {
+                                format!("You are up to date (v{CURRENT_VERSION})")
+                            };
+                            view.update_status = Some(msg.clone());
+                            view.set_toast(msg, false, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if is_manual {
+                            let msg = match err {
+                                UpdateError::RateLimited => {
+                                    if is_ja {
+                                        "GitHub API の回数制限に達しました。時間をおいて再試行してください".to_string()
+                                    } else {
+                                        "GitHub API rate limit reached. Please try again later.".to_string()
+                                    }
+                                }
+                                UpdateError::HttpStatus(code) => {
+                                    if is_ja {
+                                        format!("更新確認に失敗しました (HTTP {code})")
+                                    } else {
+                                        format!("Update check failed (HTTP {code})")
+                                    }
+                                }
+                                UpdateError::Network(_) | UpdateError::Parse(_) => {
+                                    if is_ja {
+                                        "オフラインまたは接続エラーのため更新を確認できませんでした".to_string()
+                                    } else {
+                                        "Could not check for updates (offline or network error)".to_string()
+                                    }
+                                }
+                            };
+                            view.update_status = Some(msg.clone());
+                            view.set_toast(msg, true, cx);
+                        }
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.settings.auto_check_updates = !self.settings.auto_check_updates;
+        let _ = save_gui_settings(&self.state_dir, &self.settings);
+        let msg = if self.lang == Lang::Ja {
+            if self.settings.auto_check_updates {
+                "起動時の自動更新確認を ON にしました（1日1回）".to_string()
+            } else {
+                "起動時の自動更新確認を OFF にしました".to_string()
+            }
+        } else if self.settings.auto_check_updates {
+            "Automatic update checks enabled (once daily)".to_string()
+        } else {
+            "Automatic update checks disabled".to_string()
+        };
+        self.set_toast(msg, false, cx);
+    }
+
+    pub fn open_update_download_page(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = updater::open_releases_page() {
+            self.set_toast(e, true, cx);
+        }
+    }
+
+    pub fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
+        self.available_update = None;
+        cx.notify();
     }
 
     pub fn is_modal_blocking(&self) -> bool {
@@ -191,7 +353,7 @@ impl TokenLensView {
 
         let (tx, rx) = async_channel::bounded::<ScanBundle>(1);
         let _ = std::thread::Builder::new()
-            .name("tokenlens-scan".into())
+            .name("mierutok-scan".into())
             .spawn(move || {
                 let report = build_combined_report(&cfg, lang);
                 let presets = load_presets(&state_dir).unwrap_or_else(|_| PresetsFile::built_in());
@@ -267,7 +429,7 @@ impl TokenLensView {
         let state_dir = self.state_dir.clone();
         let (tx, rx) = async_channel::bounded::<Result<PresetPlan, String>>(1);
         let _ = std::thread::Builder::new()
-            .name("tokenlens-plan".into())
+            .name("mierutok-plan".into())
             .spawn(move || {
                 let res = plan_preset(&cfg, &state_dir, &name);
                 let _ = tx.send_blocking(res);
@@ -342,7 +504,7 @@ impl TokenLensView {
         let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
 
         let _ = std::thread::Builder::new()
-            .name("tokenlens-apply".into())
+            .name("mierutok-apply".into())
             .spawn(move || {
                 let res = match action {
                     ConfirmAction::ApplyPreset { preset_name, .. } => {
@@ -419,7 +581,7 @@ impl TokenLensView {
 
         let (tx, rx) = async_channel::bounded::<Result<(String, Vec<SnapshotMeta>), String>>(1);
         let _ = std::thread::Builder::new()
-            .name("tokenlens-snapshot".into())
+            .name("mierutok-snapshot".into())
             .spawn(move || {
                 let res = save_snapshot(&report, label_opt.as_deref(), &state_dir)
                     .map(|(label, _)| (label, list_snapshots(&state_dir)));
@@ -473,7 +635,7 @@ impl TokenLensView {
         let state_dir = self.state_dir.clone();
         let (tx, rx) = async_channel::bounded::<Result<CompareReport, String>>(1);
         let _ = std::thread::Builder::new()
-            .name("tokenlens-compare".into())
+            .name("mierutok-compare".into())
             .spawn(move || {
                 let res = load_snapshot(&b, &state_dir).and_then(|sb| {
                     load_snapshot(&a, &state_dir).map(|sa| compare_snapshots(&sb, &sa))
@@ -515,9 +677,9 @@ impl TokenLensView {
         cx.notify();
 
         let default_name = if is_compare {
-            "tokenlens-diff.html"
+            "mierutok-diff.html"
         } else {
-            "tokenlens-report.html"
+            "mierutok-report.html"
         };
         let title = if self.lang == Lang::Ja {
             "HTML レポートを保存"
@@ -675,7 +837,18 @@ impl TokenLensView {
                             .text_size(px(16.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.text_primary)
-                            .child("TokenLens"),
+                            .child("MieruTok"),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(t.accent_soft)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child(format!("v{CURRENT_VERSION}")),
                     )
                     .child(
                         div()
@@ -962,9 +1135,191 @@ impl TokenLensView {
                     ),
             )
     }
+    fn render_update_banner(&self, info: &UpdateInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let is_ja = self.lang == Lang::Ja;
+        let msg = if is_ja {
+            format!(
+                "新しいバージョン MieruTok v{} が公開されています（現在: v{}）",
+                info.version, CURRENT_VERSION
+            )
+        } else {
+            format!(
+                "MieruTok v{} is available (current: v{})",
+                info.version, CURRENT_VERSION
+            )
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(18.0))
+            .py(px(8.0))
+            .bg(t.accent_soft)
+            .border_b_1()
+            .border_color(t.accent_border)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(msg),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("btn-open-releases")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(t.accent)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent_text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_update_download_page(cx);
+                            }))
+                            .child(if is_ja {
+                                "ダウンロードページを開く"
+                            } else {
+                                "Open Releases Page"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-dismiss-update")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(t.card_elevated)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.0))
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_update_banner(cx);
+                            }))
+                            .child(if is_ja { "閉じる" } else { "Dismiss" }),
+                    ),
+            )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let is_ja = self.lang == Lang::Ja;
+        let home = dirs::home_dir();
+        let state_display = redact_path(&self.state_dir, home.as_deref(), self.redact);
+        let auto_label = if self.settings.auto_check_updates {
+            if is_ja { "自動更新: ON" } else { "Auto-check: ON" }
+        } else if is_ja {
+            "自動更新: OFF"
+        } else {
+            "Auto-check: OFF"
+        };
+        let check_label = if self.is_checking_updates {
+            if is_ja { "確認中..." } else { "Checking..." }
+        } else if is_ja {
+            "更新を確認"
+        } else {
+            "Check Updates"
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(18.0))
+            .py(px(6.0))
+            .bg(t.bar_bg)
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(px(11.0))
+                    .text_color(t.text_muted)
+                    .child(format!("MieruTok v{CURRENT_VERSION}"))
+                    .child("•")
+                    .child(state_display),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .when_some(self.update_status.clone(), |el, status| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(t.text_secondary)
+                                .child(status),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("btn-auto-update-toggle")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(t.card_elevated)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.0))
+                            .text_color(if self.settings.auto_check_updates {
+                                t.text_secondary
+                            } else {
+                                t.text_muted
+                            })
+                            .hover(|s| s.bg(t.card_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_auto_check_updates(cx);
+                            }))
+                            .child(auto_label),
+                    )
+                    .child(
+                        div()
+                            .id("btn-check-updates")
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(t.card_elevated)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .hover(|s| s.bg(t.card_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_updates_manual(cx);
+                            }))
+                            .child(check_label),
+                    ),
+            )
+    }
 }
 
-impl Render for TokenLensView {
+impl Render for MieruTokView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let is_ja = self.lang == Lang::Ja;
@@ -1003,6 +1358,9 @@ impl Render for TokenLensView {
             .text_color(t.text_primary)
             .font_family("Segoe UI")
             .child(self.render_header(cx))
+            .when_some(self.available_update.clone(), |el, info| {
+                el.child(self.render_update_banner(&info, cx))
+            })
             .when_some(self.toast.clone(), |el, toast| {
                 el.child(
                     div()
@@ -1029,6 +1387,7 @@ impl Render for TokenLensView {
                     .flex_col()
                     .child(body),
             )
+            .child(self.render_footer(cx))
             .when_some(self.confirm_modal.clone(), |el, action| {
                 el.child(self.render_confirm_modal(&action, cx))
             })

@@ -9,7 +9,7 @@ pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
     let mut out = String::new();
     match lang {
         Lang::Ja => {
-            let _ = writeln!(out, "=== TokenLens 固定費レントゲン (Audit) ===");
+            let _ = writeln!(out, "=== MieruTok 固定費レントゲン (Audit) ===");
             let _ = writeln!(
                 out,
                 "有効アイテム: {} 件 (無効/旧キャッシュ: {} 件) | 毎ターン確定固定費: {} 文字 / 推定 {} tok/ターン",
@@ -27,7 +27,7 @@ pub fn render_audit(report: &AuditReport, lang: Lang) -> String {
             );
         }
         Lang::En => {
-            let _ = writeln!(out, "=== TokenLens Fixed-Cost X-Ray (Audit) ===");
+            let _ = writeln!(out, "=== MieruTok Fixed-Cost X-Ray (Audit) ===");
             let _ = writeln!(
                 out,
                 "Active items: {} (disabled/stale: {}) | Per-turn fixed cost: {} chars / ~{} tok/turn",
@@ -213,7 +213,7 @@ pub fn render_profile(report: &ProfileReport, lang: Lang) -> String {
         Lang::Ja => {
             let _ = writeln!(
                 out,
-                "=== TokenLens 実測ログ解析 (直近 {} 日 | {}ms) ===",
+                "=== MieruTok 実測ログ解析 (直近 {} 日 | {}ms) ===",
                 report.days, report.elapsed_ms
             );
             let _ = writeln!(
@@ -242,7 +242,7 @@ pub fn render_profile(report: &ProfileReport, lang: Lang) -> String {
         Lang::En => {
             let _ = writeln!(
                 out,
-                "=== TokenLens Usage Profile (Last {} days | {}ms) ===",
+                "=== MieruTok Usage Profile (Last {} days | {}ms) ===",
                 report.days, report.elapsed_ms
             );
             let _ = writeln!(
@@ -377,7 +377,7 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
         Lang::Ja => {
             let _ = writeln!(
                 out,
-                "=== TokenLens サマリー (直近 {} 日 | {}ms) ===",
+                "=== MieruTok サマリー (直近 {} 日 | {}ms) ===",
                 report.days, report.total_elapsed_ms
             );
             let _ = writeln!(
@@ -403,7 +403,7 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
         Lang::En => {
             let _ = writeln!(
                 out,
-                "=== TokenLens Summary (Last {} days | {}ms) ===",
+                "=== MieruTok Summary (Last {} days | {}ms) ===",
                 report.days, report.total_elapsed_ms
             );
             let _ = writeln!(
@@ -486,9 +486,9 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
         out,
         "\n{}",
         if lang == Lang::Ja {
-            "ヒント: `tokenlens preset apply dev --dry-run` / `minimal --dry-run` でプロファイル切替の削減見込を安全にプレビューできます。"
+            "ヒント: `mierutok preset apply dev --dry-run` / `minimal --dry-run` でプロファイル切替の削減見込を安全にプレビューできます。"
         } else {
-            "Tip: Preview safe profile switching with `tokenlens preset apply dev --dry-run` or `minimal --dry-run`."
+            "Tip: Preview safe profile switching with `mierutok preset apply dev --dry-run` or `minimal --dry-run`."
         }
     );
 
@@ -501,7 +501,7 @@ pub fn render_compare(cmp: &CompareReport, lang: Lang) -> String {
         Lang::Ja => {
             let _ = writeln!(
                 out,
-                "=== TokenLens Before/After 比較 ({} -> {}) ===",
+                "=== MieruTok Before/After 比較 ({} -> {}) ===",
                 cmp.before_label, cmp.after_label
             );
             let _ = writeln!(
@@ -548,7 +548,7 @@ pub fn render_compare(cmp: &CompareReport, lang: Lang) -> String {
         Lang::En => {
             let _ = writeln!(
                 out,
-                "=== TokenLens Before/After Comparison ({} -> {}) ===",
+                "=== MieruTok Before/After Comparison ({} -> {}) ===",
                 cmp.before_label, cmp.after_label
             );
             let _ = writeln!(
@@ -648,9 +648,9 @@ pub fn render_preset_list(presets: &PresetsFile, lang: Lang) -> String {
         out,
         "{}",
         if lang == Lang::Ja {
-            "=== TokenLens プリセット一覧 ==="
+            "=== MieruTok プリセット一覧 ==="
         } else {
-            "=== TokenLens Presets ==="
+            "=== MieruTok Presets ==="
         }
     );
     for (name, def) in &presets.presets {
@@ -692,7 +692,7 @@ pub fn render_preset_plan(plan: &PresetPlan, dry_run: bool, lang: Lang) -> Strin
         Lang::Ja => {
             let _ = writeln!(
                 out,
-                "=== TokenLens プリセット切替計画: {}{} ===",
+                "=== MieruTok プリセット切替計画: {}{} ===",
                 plan.preset_name, tag
             );
             let _ = writeln!(out, "{}", plan.description);
@@ -709,7 +709,7 @@ pub fn render_preset_plan(plan: &PresetPlan, dry_run: bool, lang: Lang) -> Strin
         Lang::En => {
             let _ = writeln!(
                 out,
-                "=== TokenLens Preset Plan: {}{} ===",
+                "=== MieruTok Preset Plan: {}{} ===",
                 plan.preset_name, tag
             );
             let _ = writeln!(out, "{}", plan.description);
@@ -789,9 +789,9 @@ pub fn render_preset_apply(res: &PresetApplyResult, lang: Lang) -> String {
                 out,
                 "{}",
                 if lang == Lang::Ja {
-                    format!("適用完了 ({} 件変更)。復元するには: `tokenlens preset restore {b}`", res.applied_changes)
+                    format!("適用完了 ({} 件変更)。復元するには: `mierutok preset restore {b}`", res.applied_changes)
                 } else {
-                    format!("Applied {} changes. Restore anytime with: `tokenlens preset restore {b}`", res.applied_changes)
+                    format!("Applied {} changes. Restore anytime with: `mierutok preset restore {b}`", res.applied_changes)
                 }
             );
         }

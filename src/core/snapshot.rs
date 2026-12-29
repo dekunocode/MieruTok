@@ -1,6 +1,8 @@
+use crate::core::legacy_fallback_dir;
 use crate::core::models::{CombinedReport, Snapshot};
 use crate::core::preset::atomic_write;
 use chrono::{DateTime, Utc};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,34 +21,44 @@ pub fn snapshots_dir(state_dir: &Path) -> PathBuf {
 }
 
 pub fn list_snapshots(state_dir: &Path) -> Vec<SnapshotMeta> {
-    let dir = snapshots_dir(state_dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
     let mut list = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !ext.eq_ignore_ascii_case("json") {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(snap) = serde_json::from_str::<Snapshot>(&text) else {
+    let mut seen_labels = HashSet::new();
+
+    let mut dirs_to_scan = vec![snapshots_dir(state_dir)];
+    if let Some(legacy) = legacy_fallback_dir(state_dir) {
+        dirs_to_scan.push(snapshots_dir(&legacy));
+    }
+
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        list.push(SnapshotMeta {
-            label: snap.label,
-            path,
-            created_at: snap.created_at,
-            fixed_tokens: snap.audit.total_estimated_tokens,
-            lazy_potential_tokens: snap.audit.total_lazy_potential_tokens,
-            cache_hit_rate: snap.profile.cache_hit_rate,
-        });
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !ext.eq_ignore_ascii_case("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(snap) = serde_json::from_str::<Snapshot>(&text) else {
+                continue;
+            };
+            if seen_labels.insert(snap.label.clone()) {
+                list.push(SnapshotMeta {
+                    label: snap.label,
+                    path,
+                    created_at: snap.created_at,
+                    fixed_tokens: snap.audit.total_estimated_tokens,
+                    lazy_potential_tokens: snap.audit.total_lazy_potential_tokens,
+                    cache_hit_rate: snap.profile.cache_hit_rate,
+                });
+            }
+        }
     }
     list.sort_by(|a, b| {
         b.created_at
@@ -90,14 +102,19 @@ pub fn load_snapshot(name_or_path: &str, state_dir: &Path) -> Result<Snapshot, S
     let path = if direct.is_file() {
         direct
     } else {
-        let dir = snapshots_dir(state_dir);
-        let candidate = if name_or_path.ends_with(".json") {
-            dir.join(name_or_path)
+        let filename = if name_or_path.ends_with(".json") {
+            name_or_path.to_string()
         } else {
-            dir.join(format!("{}.json", sanitize_label(name_or_path)))
+            format!("{}.json", sanitize_label(name_or_path))
         };
+        let candidate = snapshots_dir(state_dir).join(&filename);
         if candidate.is_file() {
             candidate
+        } else if let Some(legacy_cand) = legacy_fallback_dir(state_dir)
+            .map(|l| snapshots_dir(&l).join(&filename))
+            .filter(|p| p.is_file())
+        {
+            legacy_cand
         } else {
             return Err(format!(
                 "Snapshot '{name_or_path}' not found (checked {})",

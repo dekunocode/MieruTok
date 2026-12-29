@@ -85,7 +85,7 @@ pub fn generate_prescriptions(
                     fmt_num(profile.totals.turns),
                     fmt_num(impact)
                 ),
-                "常用しない MCP ツールは eager 設定を外して Lazy 化するか、`tokenlens preset apply minimal --dry-run` で削減効果を確認してください。".to_string(),
+                "常用しない MCP ツールは eager 設定を外して Lazy 化するか、`mierutok preset apply minimal --dry-run` で削減効果を確認してください。".to_string(),
             ),
             Lang::En => (
                 format!("Always-on Eager MCP schema: {} ({}, {})", item.name, item.agent, mode_str),
@@ -96,7 +96,7 @@ pub fn generate_prescriptions(
                     fmt_num(impact),
                     fmt_num(profile.totals.turns)
                 ),
-                "Switch non-essential MCP tools to lazy mode or preview `tokenlens preset apply minimal --dry-run`.".to_string(),
+                "Switch non-essential MCP tools to lazy mode or preview `mierutok preset apply minimal --dry-run`.".to_string(),
             ),
         };
         list.push(Prescription {
@@ -282,7 +282,7 @@ pub fn generate_prescriptions(
                         fmt_num(impact)
                     ),
                     if is_plugin {
-                        "不要なプラグインを無効化すると毎ターン固定費を削減できます。`tokenlens preset apply dev --dry-run` で事前確認してください。".to_string()
+                        "不要なプラグインを無効化すると毎ターン固定費を削減できます。`mierutok preset apply dev --dry-run` で事前確認してください。".to_string()
                     } else {
                         "使わないスキルを別フォルダへ退避すると毎ターン固定費を削減できます。".to_string()
                     },
@@ -297,7 +297,7 @@ pub fn generate_prescriptions(
                         fmt_num(impact)
                     ),
                     if is_plugin {
-                        "Disable unused plugins to cut per-turn overhead; preview with `tokenlens preset apply dev --dry-run`.".to_string()
+                        "Disable unused plugins to cut per-turn overhead; preview with `mierutok preset apply dev --dry-run`.".to_string()
                     } else {
                         "Archive inactive skills outside the active skills directory to reduce per-turn catalog size.".to_string()
                     },

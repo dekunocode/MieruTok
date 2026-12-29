@@ -1,7 +1,7 @@
-# TokenLens Phase 2 SPEC（計測精度 UP ＋ 安全なプロファイル切替 CLI）
+# MieruTok Phase 2 SPEC（計測精度 UP ＋ 安全なプロファイル切替 CLI）
 
 ## 1. 目的・対象ユーザー
-- `TokenLens` MVP を実用的な「計測→改善→効果検証」ループへ進化させる。
+- `MieruTok` MVP を実用的な「計測→改善→効果検証」ループへ進化させる。
 - MCP の **Eager / Lazy 区分** により実態に即した固定費を算出し、**自動バックアップ＆即復元つきのプロファイル切替 CLI** と **Before/After 比較（`snapshot` / `compare`）** を実装する。
 
 ## 2. Phase 2 スコープ（やること）
@@ -10,9 +10,9 @@
   - `audit` / `report` で「毎ターン確定固定費（Eager＋Rules＋Skill カタログ）」と「Lazy 展開ポテンシャル」を分離表示。
   - 実測ログのツール/スキル利用履歴と突き合わせ、未使用プラグイン・重い Rules・キャッシュ失効に対する **推定削減トークン付きの改善案** を算出。
 - **② スナップショット＆Before/After 効果比較**
-  - `tokenlens snapshot [--name <label>]`: 現在の `audit` + `profile` 指標を状態ディレクトリ（既定 `~/.config/tokenlens/snapshots/`、`--state-dir` 上書き可）へ保存。
-  - `tokenlens compare <before> <after> [--out <diff.html>] [--json]`: 固定費の増減内訳・キャッシュヒット率・新規入力トークン・キャッシュ失効件数の Before/After 差分をターミナル／HTML／JSON 出力。
-- **③ 安全なプロファイル切替 CLI（`tokenlens preset ...`）**
+  - `mierutok snapshot [--name <label>]`: 現在の `audit` + `profile` 指標を状態ディレクトリ（既定 `~/.config/mierutok/snapshots/`、`--state-dir` 上書き可）へ保存。
+  - `mierutok compare <before> <after> [--out <diff.html>] [--json]`: 固定費の増減内訳・キャッシュヒット率・新規入力トークン・キャッシュ失効件数の Before/After 差分をターミナル／HTML／JSON 出力。
+- **③ 安全なプロファイル切替 CLI（`mierutok preset ...`）**
   - サブコマンド: `preset init` / `preset list` / `preset show <name>` / `preset apply <name> [--dry-run] [--yes]` / `preset restore [backup_name]`
   - **切替対象**:
     - Antigravity プラグイン ON/OFF: `~/.gemini/config/config.json` の `plugins.<name>.enabled`（`installProvenance` 等の既存フィールドは完全保持）。
@@ -32,8 +32,8 @@
 - **Phase 2 実装タスク中での本番 `~/.gemini/config/` の実書き換え**（テストはすべてモック環境で行い、本番環境は `--dry-run` のみ。実適用と Before/After 実測はオーナー承認後の次ステップで実施）。
 
 ## 4. UI / UX・主要フロー
-- `tokenlens report` の HTML・ターミナル出力に Eager/Lazy 区分と「おすすめプリセット切替案（例：`tokenlens preset apply dev --dry-run`）」を表示。
-- `tokenlens compare before after` で見直し前後の削減効果を 1 画面および自己完結 HTML で可視化。
+- `mierutok report` の HTML・ターミナル出力に Eager/Lazy 区分と「おすすめプリセット切替案（例：`mierutok preset apply dev --dry-run`）」を表示。
+- `mierutok compare before after` で見直し前後の削減効果を 1 画面および自己完結 HTML で可視化。
 
 ## 5. 技術方針・制約
 - 既存 `src/core/` に `snapshot.rs`・`compare.rs`・`preset.rs` を追加し、CLI 層と分離（将来の GPUI 化でそのまま呼び出せる設計）。

@@ -2,7 +2,7 @@ use crate::core::models::{
     AgentKind, AuditReport, CostCategory, DuplicateSkillEntry, DuplicateSkillGroup, FixedCostItem,
     GroupCostSummary, LongDescriptionSkill, McpLoadMode,
 };
-use crate::core::preset::mcp_stash_path;
+use crate::core::preset::resolve_mcp_stash_read_path;
 use crate::core::redact::{redact_path, redact_text};
 use crate::core::tokenizer::estimate_chars_and_tokens;
 use crate::core::ScanConfig;
@@ -304,11 +304,11 @@ fn scan_antigravity(
         let mcp_cfg_path = cfg_dir.join("mcp_config.json");
         let mcp_cfg_map = parse_antigravity_mcp_config(&mcp_cfg_path);
 
-        // Parse TokenLens mcp-stash.json so stashed MCP servers are excluded even if Orca session cache lingers
+        // Parse MieruTok mcp-stash.json (with legacy fallback) so stashed MCP servers are excluded even if Orca session cache lingers
         let stashed_mcp_servers = config
             .state_dir
             .as_deref()
-            .map(|sd| parse_stashed_mcp_servers(&mcp_stash_path(sd)))
+            .map(|sd| parse_stashed_mcp_servers(&resolve_mcp_stash_read_path(sd)))
             .unwrap_or_default();
 
         // Latest Orca session mcp/ provides materialized tool schemas (not authoritative for enabledness)

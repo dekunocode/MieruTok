@@ -5,6 +5,7 @@ pub mod prescribe;
 pub mod preset;
 pub mod profile;
 pub mod redact;
+pub mod settings;
 pub mod snapshot;
 pub mod tokenizer;
 
@@ -60,12 +61,29 @@ impl ScanConfig {
     }
 }
 
-/// Resolves the default TokenLens state directory (~/.config/tokenlens or OS config dir).
+/// Resolves the default MieruTok state directory (~/.config/mierutok or OS config dir).
 pub fn default_state_dir() -> PathBuf {
+    dirs::home_dir()
+        .map(|h| h.join(".config").join("mierutok"))
+        .or_else(|| dirs::config_dir().map(|c| c.join("mierutok")))
+        .unwrap_or_else(|| PathBuf::from(".mierutok"))
+}
+
+/// Resolves the legacy pre-rename TokenLens state directory (~/.config/tokenlens) for read-only fallback.
+pub fn legacy_state_dir() -> Option<PathBuf> {
     dirs::home_dir()
         .map(|h| h.join(".config").join("tokenlens"))
         .or_else(|| dirs::config_dir().map(|c| c.join("tokenlens")))
-        .unwrap_or_else(|| PathBuf::from(".tokenlens"))
+}
+
+/// Returns the legacy state directory when using the default state directory and the legacy folder exists.
+/// Custom `--state-dir` overrides (including tests) never fall back to the user's real legacy directory.
+pub fn legacy_fallback_dir(state_dir: &std::path::Path) -> Option<PathBuf> {
+    if state_dir == default_state_dir() {
+        legacy_state_dir().filter(|p| p.is_dir())
+    } else {
+        None
+    }
 }
 
 /// Runs audit + profile + diet prescriptions and bundles them into a CombinedReport.

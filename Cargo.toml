@@ -1,19 +1,20 @@
 [package]
-name = "tokenlens"
-version = "0.3.0"
+name = "mierutok"
+version = "0.1.0"
 edition = "2024"
 description = "Local-only token & fixed-cost diagnostic CLI and GPUI desktop app for AI coding agents (Antigravity, Codex, Claude Code)"
 license = "MIT"
+repository = "https://github.com/dekunocode/MieruTok"
 readme = "README.md"
 keywords = ["cli", "gui", "llm", "tokens", "ai-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
-name = "tokenlens"
+name = "mierutok"
 path = "src/main.rs"
 
 [[bin]]
-name = "tokenlens-gui"
+name = "mierutok-gui"
 path = "src/gui_main.rs"
 
 [dependencies]

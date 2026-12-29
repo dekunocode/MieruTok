@@ -3,14 +3,14 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tokenlens::core::audit::run_audit;
-use tokenlens::core::compare::compare_snapshots;
-use tokenlens::core::models::Lang;
-use tokenlens::core::preset::{apply_preset, init_presets, load_presets, plan_preset, restore_backup};
-use tokenlens::core::profile::run_profile;
-use tokenlens::core::snapshot::{load_snapshot, save_snapshot};
-use tokenlens::core::{ScanConfig, build_combined_report, default_state_dir};
-use tokenlens::render::{html, json, terminal};
+use mierutok::core::audit::run_audit;
+use mierutok::core::compare::compare_snapshots;
+use mierutok::core::models::Lang;
+use mierutok::core::preset::{apply_preset, init_presets, load_presets, plan_preset, restore_backup};
+use mierutok::core::profile::run_profile;
+use mierutok::core::snapshot::{load_snapshot, save_snapshot};
+use mierutok::core::{ScanConfig, build_combined_report, default_state_dir};
+use mierutok::render::{html, json, terminal};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum LangArg {
@@ -29,7 +29,7 @@ impl From<LangArg> for Lang {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "tokenlens",
+    name = "mierutok",
     version,
     about = "Local-only token & fixed-cost diagnostic CLI for AI coding agents"
 )]
@@ -46,7 +46,7 @@ struct Cli {
     #[arg(long, global = true)]
     no_redact: bool,
 
-    /// Override TokenLens state directory (snapshots, presets, backups)
+    /// Override MieruTok state directory (snapshots, presets, backups)
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
 

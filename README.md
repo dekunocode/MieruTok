@@ -1,136 +1,122 @@
-# TokenLens
+# MieruTok
 
-Local-only token & fixed-cost diagnostic CLI + native **Rust / GPUI desktop app (`tokenlens-gui`)** + safe profile switcher for AI coding agents (**Antigravity / Orca**, **Codex**, and **Claude Code**).
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md)
 
-TokenLens X-rays your per-turn prompt fixed costs (Rules, Skills, Plugins, and **Eager vs. Lazy MCP** schemas), detects duplicate skills and verbose skill `description` frontmatter (>120 tok), streams local session logs to measure uncached input, cache hit rate, cache expiry re-billing, and bloated tool outputs, generates concrete diet prescriptions, and lets you safely switch Antigravity plugin/MCP presets with automatic backups and Before/After comparison.
+**AI コーディングエージェントの「見えないトークン固定費」を、ローカルだけでレントゲン可視化。**  
+**Antigravity / Orca**・**Codex**・**Claude Code** に対応した、完全ローカル動作のトークン＆固定費診断 CLI（`mierutok`）＋ Rust / GPUI ネイティブデスクトップアプリ（`mierutok-gui`）です。
 
-## Features
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square)
+![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20GPUI%200.3.0-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v0.1.0-2ea44f?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
-- **Dual Binaries, Shared Core (`tokenlens` CLI + `tokenlens-gui` Desktop App)**:
-  - `tokenlens` — fast terminal/JSON/HTML CLI for scripts and automation.
-  - `tokenlens-gui` — native Windows desktop dashboard built with **Rust + GPUI 0.3.0** featuring 4 tabs (**Overview**, **Context Audit**, **Session Profiler**, **Presets & Compare**), JA/EN toggle, Dark/Light theme, asynchronous background scanning, `.occlude()` confirmation modals, and self-contained HTML export.
-- **100% Local & Privacy-First**: Zero network calls. Redacts local usernames in paths (`~/...`, `/home/<user>/...`) by default in both CLI and GUI (`--no-redact` / GUI toggle available). Prompt bodies and conversation text are never included in reports.
-- **Accurate MCP Eager / Lazy Classification & Stashed Cache Exclusion**:
-  - Separates **per-turn guaranteed fixed cost** (Rules + Skill catalogs + Eager MCP schemas + Lazy MCP tool-name lists) from **on-demand Lazy expansion potential**.
-  - Excludes MCP servers removed from `mcp_config.json` or stashed in `mcp-stash.json` even when historical `agy-sessions/*/mcp/` caches remain on disk, ensuring `--dry-run` projections match post-apply `audit` 100%.
-- **Duplicate Skill & Long `description` Diagnostics**:
-  - Automatically detects skills registered from multiple active sources (e.g., `~/.gemini/config/skills/` and `plugins/*/skills/`) and flags `SKILL.md` frontmatter `description` fields exceeding 120 estimated tokens (~70% reducible via a concise 1-line summary without editing skill bodies).
-- **Multi-Agent Auto-Detection**:
-  - **Antigravity / Orca**: `~/.gemini/GEMINI.md`, `~/.gemini/config/` (rules, skills, plugins, `config.json`, `mcp_config.json`), `~/.agents/skills/`, `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`, `%APPDATA%/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl`
-  - **Codex**: `~/.codex/AGENTS.md`, `~/.codex/config.toml`, `~/.codex/skills/`, `~/.codex/sessions/**/*.jsonl`
-  - **Claude Code**: `~/.claude/CLAUDE.md`, `~/.claude/rules/`, `~/.claude/skills/`, `~/.claude/plugins/`, `~/.claude/settings.json`, `~/.claude/projects/**/*.jsonl`
-- **Before / After Snapshots (`snapshot` & `compare`)**:
-  - Save named snapshots and compare fixed cost, Lazy potential, uncached input, cache hit rate, and cache expiry deltas in terminal, JSON, or self-contained HTML.
-- **Safe Profile Switcher (`preset`)**:
-  - Built-in editable presets (`minimal`, `dev`, `web`, `full`) via `~/.config/tokenlens/presets.toml`.
-  - Non-destructive `serde_json::Value` patching of `config.json` (preserves `installProvenance`, `installedFrom`, `userSettings`, etc.).
-  - Lossless MCP stashing (`mcp-stash.json`) + atomic writes + automatic `backup-initial` and timestamped backups + 1-command `preset restore`.
-- **Zero-Dependency HTML Reports**: Single self-contained HTML file with inline CSS, inline SVG charts, and automatic light/dark mode.
+---
 
-## Installation
+![MieruTok 概要画面（ダークテーマ・日本語 UI）](docs/screenshots/overview-ja.png)
 
-```bash
+## 主な特徴
+
+- **2 バイナリ・共通コア（`mierutok` CLI ＋ `mierutok-gui` デスクトップアプリ）**
+  - `mierutok.exe`: ターミナル要約・JSON・自己完結 HTML レポート出力・スナップショット比較・安全なプリセット切替に対応した高速 CLI。
+  - `mierutok-gui.exe`: **Rust + GPUI 0.3.0** 製ネイティブ GUI。4 タブ（**概要** / **固定費監査** / **セッション分析** / **プリセット・比較**）、日本語／英語切替、ダーク／ライトテーマ、非同期スキャン、HTML 書き出しに対応。
+- **毎ターン固定費のレントゲン診断（Context Audit）**
+  - Rules（`GEMINI.md` / `AGENTS.md` / `CLAUDE.md`）、Skills（`SKILL.md`）、Plugins、および **Eager / Lazy MCP スキーマ** の文字数と推定トークン数をエージェント別・カテゴリ別に可視化。
+  - **重複スキル検出**（`~/.gemini/config/skills/` とプラグイン配下の二重登録）や **長文 `description`（>120 tok）** を自動警告。
+- **実測セッションログ解析（Session Profiler）**
+  - ローカルの JSONL セッションログをストリーミング解析し、新規入力（非キャッシュ）・キャッシュ読込・出力トークン・キャッシュヒット率・**キャッシュ失効による再課金イベント**・出力が肥大化しているツールを集計。
+- **安全なプロファイル切替 ＆ Before/After 比較**
+  - `~/.config/mierutok/presets.toml` による編集可能プリセット（`minimal` / `dev` / `web` / `full`）。
+  - `--dry-run` での事前差分プレビュー、適用前の自動バックアップ（`backup-initial`＋タイムスタンプ付き）、`mcp-stash.json` への可逆退避、1 クリック／1 コマンド復元に対応。
+  - スナップショット保存と Before/After 比較（ターミナル・GUI・自己完結 HTML）で削減効果を定量確認。
+- **プライバシー最優先 ＆ 匿名化 ON が既定**
+  - すべての設定・ログ解析はローカル完結で、設定ファイルやログ内容を外部へ送信しません（更新確認時のみ GitHub Releases API へ接続。自動確認は画面下部からいつでも ON/OFF 可能）。
+  - パス中のユーザー名は既定で `~` や `<user>` に自動短縮（匿名化）され、スクショや HTML レポートを安全に共有できます。
+
+## スクリーンショット
+
+| 概要（ダーク・日本語） | 固定費監査（Eager/Lazy・重複検出） |
+|---|---|
+| ![概要画面](docs/screenshots/overview-ja.png) | ![固定費監査画面](docs/screenshots/audit-ja.png) |
+
+| セッション分析（キャッシュ率・ツール肥大） | プリセット・比較（Dry-Run・Before/After） |
+|---|---|
+| ![セッション分析画面](docs/screenshots/profiler-ja.png) | ![プリセット・比較画面](docs/screenshots/presets-compare-ja.png) |
+
+| ライトテーマ（English UI） |
+|---|
+| ![ライトテーマ英語 UI](docs/screenshots/overview-light-en.png) |
+
+## ダウンロードと使い方
+
+[GitHub Releases（最新版）](https://github.com/dekunocode/MieruTok/releases/latest) から `MieruTok-v0.1.0-windows-x64.zip` をダウンロードし、任意のフォルダへ展開してください。
+
+- **デスクトップアプリ**: `mierutok-gui.exe` をダブルクリックして起動します（起動時に自動でローカル設定とログを非同期スキャンします）。
+- **CLI**: `mierutok.exe` を PATH の通ったフォルダに置くか、展開先から実行します。
+- **アプリ内更新チェック**: GUI 下部のステータスバーから「更新を確認」で手動チェック、および「自動更新: ON/OFF」（既定 ON・1 日 1 回）を切り替えられます。新版がある場合は通知バナーから公式 GitHub Releases ページを開けます。
+
+## CLI コマンド一覧
+
+```powershell
+# 1 画面サマリー（固定費 TOP5 + 直近 14 日プロファイル + 削減処方箋）
+mierutok
+
+# 固定費レントゲン監査（Rules / Skills / Plugins / Eager & Lazy MCP）
+mierutok audit
+
+# 実測セッションログ解析（直近 14 日 / --days 0 で全期間）
+mierutok profile --days 14
+
+# 統合診断 + 自己完結 HTML レポート出力（既定ブラウザで開く）
+mierutok report --days 14 --out ./mierutok-report.html --open
+
+# 英語出力 / JSON 出力 / 匿名化オフ
+mierutok --lang en
+mierutok report --days 14 --json
+mierutok audit --no-redact
+
+# スナップショット保存 & Before/After 比較
+mierutok snapshot --name before
+mierutok snapshot --name after
+mierutok compare before after --out ./mierutok-diff.html --open
+
+# 安全なプリセット切替（Antigravity 向け）
+mierutok preset init
+mierutok preset list
+mierutok preset show dev
+mierutok preset apply minimal --dry-run
+mierutok preset apply dev
+mierutok preset restore
+```
+
+### 主なグローバルオプション
+
+| オプション | 説明 |
+|---|---|
+| `--lang <ja\|en>` | 出力言語（既定: `ja`） |
+| `--json` | 構造化 JSON を出力 |
+| `--no-redact` | パスのユーザー名匿名化（`~` / `<user>`）を無効化 |
+| `--state-dir <DIR>` | 状態保存先ディレクトリを上書き（既定: `~/.config/mierutok`） |
+| `--gemini-dir` / `--agents-dir` / `--orca-sessions-dir` / `--codex-dir` / `--claude-dir` | 各エージェントの読取対象ディレクトリを個別に上書き |
+
+## 対応する読み取り対象
+
+- **Antigravity / Orca**: `~/.gemini/GEMINI.md`, `~/.gemini/config/`（rules, skills, plugins, `config.json`, `mcp_config.json`）, `~/.agents/skills/`, `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`, `%APPDATA%/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl`
+- **Codex**: `~/.codex/AGENTS.md`, `~/.codex/skills/`, `~/.codex/config.toml`, `~/.codex/sessions/**/*.jsonl`
+- **Claude Code**: `~/.claude/CLAUDE.md`, `~/.claude/rules/`, `~/.claude/skills/`, `~/.claude/settings.json`, `~/.claude/projects/**/*.jsonl`
+
+## ソースからビルド
+
+必要環境: Windows 10/11 (x64)、Rust toolchain (edition 2024)、Visual Studio Build Tools (MSVC)。
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
 cargo build --release
-# Binaries:
-#   target/release/tokenlens      (or tokenlens.exe)      — CLI
-#   target/release/tokenlens-gui  (or tokenlens-gui.exe)  — GPUI Desktop App
+# 生成物:
+#   target/release/mierutok.exe      — CLI
+#   target/release/mierutok-gui.exe  — GPUI デスクトップアプリ
 ```
 
-## Usage
+## ライセンス
 
-### Desktop App (`tokenlens-gui`)
-
-Launch `tokenlens-gui.exe` to scan local configs and recent session logs asynchronously (~200ms) and explore:
-- **Overview**: KPI cards, per-agent & per-category horizontal bar charts, and Top Diet Prescriptions.
-- **Context Audit**: Live search, agent/category/issue filters, Eager/Lazy MCP tags, and `DUP` / `DESC >120t` warning badges.
-- **Session Profiler**: 7 / 14 / 30-day window switching, daily cache efficiency stacked chart, per-model breakdown, worst sessions, and cache expiry events.
-- **Presets & Compare**: 1-click Dry-Run previews (`minimal` / `dev` / `web` / `full`), confirmation-modal Apply & backup Restore, Snapshot saving, 2-point Before/After comparison, and self-contained HTML export.
-
-### 1. Measure & Diagnose (Read-Only)
-
-```bash
-# 1-screen executive summary (default: last 14 days, Japanese)
-tokenlens
-
-# Fixed-cost X-ray with Eager/Lazy MCP split
-tokenlens audit
-
-# Actual usage profile (daily, model, cache hit rate, cache expiries, tool output size)
-tokenlens profile --days 14
-
-# Combined summary + self-contained HTML report
-tokenlens report --days 14 --out ./tokenlens-report.html --open
-
-# English / JSON / unredacted paths
-tokenlens --lang en
-tokenlens report --days 14 --json
-tokenlens audit --no-redact
-```
-
-### 2. Snapshot & Before/After Compare
-
-```bash
-# Save baseline snapshot
-tokenlens snapshot --name before
-
-# ...adjust plugins/MCPs or switch preset...
-
-# Save follow-up snapshot and compare
-tokenlens snapshot --name after
-tokenlens compare before after --out ./tokenlens-diff.html --open
-```
-
-### 3. Safe Profile Switching (Antigravity Plugins & MCP)
-
-```bash
-# Initialize editable presets.toml (~/.config/tokenlens/presets.toml)
-tokenlens preset init
-
-# List or inspect presets
-tokenlens preset list
-tokenlens preset show dev
-
-# Preview exact changes and estimated token savings (zero files modified)
-tokenlens preset apply minimal --dry-run
-tokenlens preset apply dev --dry-run
-
-# Apply with automatic backup (creates backup-initial on first run + timestamped backup)
-tokenlens preset apply dev
-
-# Restore previous or initial configuration byte-for-byte
-tokenlens preset restore
-tokenlens preset restore backup-initial
-```
-
-### Global Path Overrides
-
-- `--state-dir <PATH>` (snapshots, `presets.toml`, `mcp-stash.json`, backups)
-- `--gemini-dir <PATH>`
-- `--agents-dir <PATH>`
-- `--orca-sessions-dir <PATH>`
-- `--codex-dir <PATH>`
-- `--claude-dir <PATH>`
-
-## Architecture
-
-```text
-src/
-  core/        # Reusable engine (audit, profile, prescribe, snapshot, compare, preset, redact, tokenizer)
-  render/      # Output renderers (terminal, JSON, self-contained HTML)
-  gui/         # GPUI 0.3.0 desktop dashboard (theme, search_input, view, tabs)
-  lib.rs       # Library exports shared by CLI and GUI
-  main.rs      # CLI entrypoint (tokenlens)
-  gui_main.rs  # Desktop GUI entrypoint (tokenlens-gui)
-resources/
-  app.rc       # UTF-8 Windows VERSIONINFO + embedded icon
-  tokenlens.ico
-docs/
-  spec-phase2.md
-  spec-phase3.md
-tests/
-  tokenlens_tests.rs
-```
-
-## License
-
-MIT
+[MIT License](LICENSE) — Copyright (c) 2026 dekunocode

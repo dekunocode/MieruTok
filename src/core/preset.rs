@@ -1,4 +1,5 @@
 use crate::core::audit::run_audit;
+use crate::core::legacy_fallback_dir;
 use crate::core::models::{
     AgentKind, CostCategory, PresetApplyResult, PresetChange, PresetPlan,
 };
@@ -99,21 +100,43 @@ pub fn mcp_stash_path(state_dir: &Path) -> PathBuf {
     state_dir.join("mcp-stash.json")
 }
 
+/// Resolves the readable `mcp-stash.json` path, falling back read-only to legacy `~/.config/tokenlens`
+/// when the primary file does not yet exist.
+pub fn resolve_mcp_stash_read_path(state_dir: &Path) -> PathBuf {
+    let primary = mcp_stash_path(state_dir);
+    if primary.is_file() {
+        return primary;
+    }
+    if let Some(legacy) = legacy_fallback_dir(state_dir) {
+        let legacy_stash = mcp_stash_path(&legacy);
+        if legacy_stash.is_file() {
+            return legacy_stash;
+        }
+    }
+    primary
+}
+
 pub fn backups_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("backups")
 }
 
 pub fn list_backups(state_dir: &Path) -> Vec<String> {
-    let bdir = backups_dir(state_dir);
-    let Ok(entries) = fs::read_dir(&bdir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    names.sort();
+    let mut set = BTreeSet::new();
+    let mut dirs_to_scan = vec![backups_dir(state_dir)];
+    if let Some(legacy) = legacy_fallback_dir(state_dir) {
+        dirs_to_scan.push(backups_dir(&legacy));
+    }
+    for bdir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&bdir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                set.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    let mut names: Vec<String> = set.into_iter().collect();
     names.reverse();
     names
 }
@@ -131,10 +154,17 @@ pub fn init_presets(state_dir: &Path) -> Result<(PathBuf, bool), String> {
 }
 
 pub fn load_presets(state_dir: &Path) -> Result<PresetsFile, String> {
-    let path = presets_file_path(state_dir);
-    if !path.is_file() {
+    let primary = presets_file_path(state_dir);
+    let path = if primary.is_file() {
+        primary
+    } else if let Some(legacy) = legacy_fallback_dir(state_dir)
+        .map(|l| presets_file_path(&l))
+        .filter(|p| p.is_file())
+    {
+        legacy
+    } else {
         return Ok(PresetsFile::built_in());
-    }
+    };
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     toml::from_str::<PresetsFile>(&content)
@@ -159,7 +189,7 @@ pub fn plan_preset(
         .ok_or_else(|| "Antigravity ~/.gemini directory not found".to_string())?;
     let config_json_path = gemini_cfg.join("config.json");
     let mcp_config_path = gemini_cfg.join("mcp_config.json");
-    let stash_path = mcp_stash_path(state_dir);
+    let stash_path = resolve_mcp_stash_read_path(state_dir);
 
     let mut audit_cfg = config.clone();
     audit_cfg.state_dir = Some(state_dir.to_path_buf());
@@ -321,6 +351,7 @@ pub fn apply_preset(
     let config_json_path = gemini_cfg.join("config.json");
     let mcp_config_path = gemini_cfg.join("mcp_config.json");
     let stash_path = mcp_stash_path(state_dir);
+    let stash_read_path = resolve_mcp_stash_read_path(state_dir);
 
     // 1. Automatic backups: backup-initial (once) + timestamped backup (every apply)
     let bdir = backups_dir(state_dir);
@@ -328,7 +359,7 @@ pub fn apply_preset(
 
     let initial_dir = bdir.join("backup-initial");
     let initial_backup_created = if !initial_dir.is_dir() {
-        snapshot_config_files(&initial_dir, &config_json_path, &mcp_config_path, &stash_path)?;
+        snapshot_config_files(&initial_dir, &config_json_path, &mcp_config_path, &stash_read_path)?;
         true
     } else {
         false
@@ -336,7 +367,7 @@ pub fn apply_preset(
 
     let backup_name = Utc::now().format("backup-%Y%m%d-%H%M%S").to_string();
     let ts_dir = bdir.join(&backup_name);
-    snapshot_config_files(&ts_dir, &config_json_path, &mcp_config_path, &stash_path)?;
+    snapshot_config_files(&ts_dir, &config_json_path, &mcp_config_path, &stash_read_path)?;
 
     // 2. Non-destructive patch of config.json (preserving installProvenance, installedFrom, etc.)
     let has_plugin_changes = plan.changes.iter().any(|c| c.kind == "plugin");
@@ -375,7 +406,7 @@ pub fn apply_preset(
         if !mcp_root.is_object() {
             mcp_root = Value::Object(Map::new());
         }
-        let mut stash_root = read_json_or_empty(&stash_path)?;
+        let mut stash_root = read_json_or_empty(&stash_read_path)?;
         if !stash_root.is_object() {
             stash_root = Value::Object(Map::new());
         }
@@ -430,36 +461,38 @@ pub fn restore_backup(
     state_dir: &Path,
     backup_name: Option<&str>,
 ) -> Result<String, String> {
-    let bdir = backups_dir(state_dir);
-    if !bdir.is_dir() {
-        return Err(format!("No backups directory found at {}", bdir.display()));
+    let all_names = list_backups(state_dir);
+    if all_names.is_empty() {
+        return Err(format!(
+            "No backups directory found at {}",
+            backups_dir(state_dir).display()
+        ));
     }
 
     let chosen_name = match backup_name {
         Some(name) => name.to_string(),
         None => {
-            let mut names: Vec<String> = fs::read_dir(&bdir)
-                .map_err(|e| format!("Failed to list backups: {e}"))?
-                .flatten()
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect();
-            names.sort();
-            // Prefer latest timestamped backup, fallback to backup-initial
-            names
+            // list_backups returns descending order; prefer latest timestamped backup, fallback to backup-initial
+            all_names
                 .iter()
-                .rev()
                 .find(|n| n.as_str() != "backup-initial")
-                .or_else(|| names.last())
+                .or_else(|| all_names.first())
                 .cloned()
                 .ok_or_else(|| "No backups available to restore".to_string())?
         }
     };
 
-    let src_dir = bdir.join(&chosen_name);
-    if !src_dir.is_dir() {
+    let primary_src = backups_dir(state_dir).join(&chosen_name);
+    let src_dir = if primary_src.is_dir() {
+        primary_src
+    } else if let Some(legacy_src) = legacy_fallback_dir(state_dir)
+        .map(|l| backups_dir(&l).join(&chosen_name))
+        .filter(|p| p.is_dir())
+    {
+        legacy_src
+    } else {
         return Err(format!("Backup '{chosen_name}' not found"));
-    }
+    };
 
     let gemini_cfg = config
         .gemini_dir
@@ -541,7 +574,7 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let tmp_path = target.with_file_name(format!(".{file_name}.tokenlens.tmp"));
+    let tmp_path = target.with_file_name(format!(".{file_name}.mierutok.tmp"));
     fs::write(&tmp_path, bytes)
         .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
     fs::rename(&tmp_path, target).map_err(|e| {

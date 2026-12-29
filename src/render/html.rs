@@ -6,9 +6,9 @@ use std::fmt::Write;
 pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
     let is_ja = lang == Lang::Ja;
     let title = if is_ja {
-        "TokenLens 診断レポート"
+        "MieruTok 診断レポート"
     } else {
-        "TokenLens Diagnostic Report"
+        "MieruTok Diagnostic Report"
     };
 
     let fixed_bars_svg = build_fixed_cost_svg(report);
@@ -270,7 +270,7 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
     {rx_cards}
     <div class="rx-card" style="background:var(--bar-bg);">
       <strong>{preset_tip_title}</strong>
-      <p class="rx-detail"><code>tokenlens preset apply dev --dry-run</code> / <code>tokenlens preset apply minimal --dry-run</code></p>
+      <p class="rx-detail"><code>mierutok preset apply dev --dry-run</code> / <code>mierutok preset apply minimal --dry-run</code></p>
     </div>
   </section>
 
@@ -320,7 +320,7 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
     </div>
   </section>
 
-  <footer>Generated locally by TokenLens (offline, read-only, zero external assets).</footer>
+  <footer>Generated locally by MieruTok (offline, read-only, zero external assets).</footer>
 </div>
 </body>
 </html>
@@ -495,9 +495,9 @@ fn esc(s: &str) -> String {
 pub fn render_compare_html(cmp: &CompareReport, lang: Lang) -> String {
     let is_ja = lang == Lang::Ja;
     let title = if is_ja {
-        format!("TokenLens Before/After 比較 ({} → {})", cmp.before_label, cmp.after_label)
+        format!("MieruTok Before/After 比較 ({} → {})", cmp.before_label, cmp.after_label)
     } else {
-        format!("TokenLens Comparison ({} → {})", cmp.before_label, cmp.after_label)
+        format!("MieruTok Comparison ({} → {})", cmp.before_label, cmp.after_label)
     };
 
     let mut cat_rows = String::new();

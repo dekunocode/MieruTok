@@ -1,14 +1,14 @@
 use crate::gui::theme::Theme;
-use crate::gui::view::TokenLensView;
+use crate::gui::view::MieruTokView;
 use gpui::{Context, FontWeight, Hsla, SharedString, div, prelude::*, px};
-use tokenlens::core::models::{AgentKind, CostCategory, GroupCostSummary, Lang, Severity};
-use tokenlens::core::prescribe::fmt_num;
-use tokenlens::render::terminal::fmt_signed;
+use mierutok::core::models::{AgentKind, CostCategory, GroupCostSummary, Lang, Severity};
+use mierutok::core::prescribe::fmt_num;
+use mierutok::render::terminal::fmt_signed;
 
 // ============================================================================
 // Tab 1: Overview
 // ============================================================================
-pub fn render_overview(view: &TokenLensView, _cx: &mut Context<TokenLensView>) -> impl IntoElement {
+pub fn render_overview(view: &MieruTokView, _cx: &mut Context<MieruTokView>) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
     let report = view.report.as_ref().expect("report checked by caller");
@@ -200,7 +200,7 @@ pub fn render_overview(view: &TokenLensView, _cx: &mut Context<TokenLensView>) -
 // ============================================================================
 // Tab 2: Context Audit
 // ============================================================================
-pub fn render_audit(view: &TokenLensView, cx: &mut Context<TokenLensView>) -> impl IntoElement {
+pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
     let report = view.report.as_ref().expect("report checked by caller");
@@ -551,7 +551,7 @@ pub fn render_audit(view: &TokenLensView, cx: &mut Context<TokenLensView>) -> im
 // ============================================================================
 // Tab 3: Session Profiler
 // ============================================================================
-pub fn render_profiler(view: &TokenLensView, cx: &mut Context<TokenLensView>) -> impl IntoElement {
+pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
     let prof = &view.report.as_ref().expect("report checked by caller").profile;
@@ -917,8 +917,8 @@ pub fn render_profiler(view: &TokenLensView, cx: &mut Context<TokenLensView>) ->
 // Tab 4: Presets & Compare
 // ============================================================================
 pub fn render_presets_compare(
-    view: &TokenLensView,
-    cx: &mut Context<TokenLensView>,
+    view: &MieruTokView,
+    cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
@@ -1274,8 +1274,8 @@ pub fn render_presets_compare(
 }
 
 fn render_dry_run_panel(
-    view: &TokenLensView,
-    cx: &mut Context<TokenLensView>,
+    view: &MieruTokView,
+    cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
@@ -1443,7 +1443,7 @@ fn render_dry_run_panel(
         .into_any_element()
 }
 
-fn render_compare_panel(view: &TokenLensView) -> impl IntoElement {
+fn render_compare_panel(view: &MieruTokView) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
     let Some(cmp) = &view.compare_report else {
@@ -1819,7 +1819,7 @@ fn agent_filter_btn(
     target: Option<AgentKind>,
     label: &'static str,
     current: Option<AgentKind>,
-    cx: &mut Context<TokenLensView>,
+    cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     filter_pill(
         t,
@@ -1838,7 +1838,7 @@ fn cat_filter_btn(
     target: Option<CostCategory>,
     label: &'static str,
     current: Option<CostCategory>,
-    cx: &mut Context<TokenLensView>,
+    cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     filter_pill(
         t,
@@ -1856,9 +1856,9 @@ fn snapshot_picker_row(
     t: Theme,
     title: &'static str,
     side: &'static str,
-    snapshots: &[tokenlens::core::snapshot::SnapshotMeta],
+    snapshots: &[mierutok::core::snapshot::SnapshotMeta],
     selected: Option<&str>,
-    cx: &mut Context<TokenLensView>,
+    cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     div()
         .flex()

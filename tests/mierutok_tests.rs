@@ -2,17 +2,17 @@ use chrono::{TimeZone, Utc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use tokenlens::core::audit::run_audit;
-use tokenlens::core::compare::compare_snapshots;
-use tokenlens::core::models::{AgentKind, CombinedReport, CostCategory, Lang, McpLoadMode};
-use tokenlens::core::prescribe::generate_prescriptions;
-use tokenlens::core::preset::{apply_preset, init_presets, mcp_stash_path, restore_backup};
-use tokenlens::core::profile::run_profile_at;
-use tokenlens::core::redact::{redact_path, redact_text};
-use tokenlens::core::snapshot::{load_snapshot, save_snapshot};
-use tokenlens::core::tokenizer::estimate_chars_and_tokens;
-use tokenlens::core::ScanConfig;
-use tokenlens::render::{html, json, terminal};
+use mierutok::core::audit::run_audit;
+use mierutok::core::compare::compare_snapshots;
+use mierutok::core::models::{AgentKind, CombinedReport, CostCategory, Lang, McpLoadMode};
+use mierutok::core::prescribe::generate_prescriptions;
+use mierutok::core::preset::{apply_preset, init_presets, mcp_stash_path, restore_backup};
+use mierutok::core::profile::run_profile_at;
+use mierutok::core::redact::{redact_path, redact_text};
+use mierutok::core::snapshot::{load_snapshot, save_snapshot};
+use mierutok::core::tokenizer::estimate_chars_and_tokens;
+use mierutok::core::ScanConfig;
+use mierutok::render::{html, json, terminal};
 
 fn write_text(path: &Path, content: &str) {
     if let Some(p) = path.parent() {
@@ -228,9 +228,9 @@ fn full_mock_audit_profile_cache_expiry_and_malformed_jsonl() {
     assert!(!html_doc.contains("http://") && !html_doc.contains("https://"));
 
     let term_ja = terminal::render_summary(&combined, Lang::Ja);
-    assert!(term_ja.contains("TokenLens サマリー"));
+    assert!(term_ja.contains("MieruTok サマリー"));
     let term_en = terminal::render_summary(&combined, Lang::En);
-    assert!(term_en.contains("TokenLens Summary"));
+    assert!(term_en.contains("MieruTok Summary"));
 
     let json_str = json::to_pretty_json(&combined).unwrap();
     assert!(json_str.contains("\"total_recharged_tokens\": 24000"));
@@ -713,4 +713,34 @@ fn duplicate_skill_and_long_description_detection_and_prescriptions() {
     assert!(term.contains("[長文 description スキル"));
     assert!(term.contains("[DUP]"));
     assert!(term.contains("[LONG-DESC:"));
+}
+
+#[test]
+fn gui_settings_roundtrip_and_utf8_bom_tolerance() {
+    use mierutok::core::settings::{
+        GuiSettings, load_gui_settings, save_gui_settings, settings_file_path,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path();
+
+    // Missing file returns defaults (auto_check_updates = true)
+    let def = load_gui_settings(state_dir);
+    assert!(def.auto_check_updates);
+    assert_eq!(def.last_update_check_epoch, 0);
+
+    // Save & reload
+    let custom = GuiSettings {
+        auto_check_updates: false,
+        last_update_check_epoch: 1_798_500_000,
+    };
+    save_gui_settings(state_dir, &custom).unwrap();
+    assert_eq!(load_gui_settings(state_dir), custom);
+
+    // UTF-8 BOM tolerant loading + serde(default) for missing fields
+    let bom_json = "\u{feff}{\"last_update_check_epoch\": 42}";
+    fs::write(settings_file_path(state_dir), bom_json).unwrap();
+    let loaded = load_gui_settings(state_dir);
+    assert!(loaded.auto_check_updates);
+    assert_eq!(loaded.last_update_check_epoch, 42);
 }
