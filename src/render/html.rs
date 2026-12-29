@@ -1,6 +1,6 @@
 use crate::core::models::{CombinedReport, CompareReport, Lang, Severity};
 use crate::core::prescribe::fmt_num;
-use crate::render::terminal::fmt_signed;
+use crate::render::terminal::{fmt_compact_k, fmt_signed};
 use std::fmt::Write;
 
 pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
@@ -13,6 +13,7 @@ pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
 
     let fixed_bars_svg = build_fixed_cost_svg(report);
     let daily_chart_svg = build_daily_chart_svg(report, is_ja);
+    let cold_start_svg = build_daily_first_turn_svg(report, is_ja);
 
     let mut rx_cards = String::new();
     if report.prescriptions.is_empty() {
@@ -109,19 +110,55 @@ pub fn render_html(report: &CombinedReport, lang: Lang) -> String {
 
     let mut session_rows = String::new();
     for s in report.profile.worst_sessions.iter().take(15) {
+        let cold_str = s
+            .first_turn_input_tokens
+            .map(fmt_compact_k)
+            .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             session_rows,
-            "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{:.1}%</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{:.1}%</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
             esc(s.agent.display_name()),
             esc(&short_id(&s.session_id)),
             esc(&s.primary_model),
             fmt_num(s.totals.turns),
             fmt_num(s.totals.uncached_input),
+            esc(&cold_str),
             s.cache_hit_rate,
             s.cache_expiry_count,
             fmt_num(s.recharged_tokens)
         );
     }
+
+    let (ft_val, ft_sub) = if report.profile.first_turn_stats.count > 0 {
+        let ft = &report.profile.first_turn_stats;
+        (
+            format!("{} tok", fmt_num(ft.median)),
+            if is_ja {
+                format!(
+                    "平均 {} / 最小 {} ({} 件)",
+                    fmt_compact_k(ft.avg),
+                    fmt_compact_k(ft.min),
+                    ft.count
+                )
+            } else {
+                format!(
+                    "Avg {} / Min {} ({} sessions)",
+                    fmt_compact_k(ft.avg),
+                    fmt_compact_k(ft.min),
+                    ft.count
+                )
+            },
+        )
+    } else {
+        (
+            if is_ja {
+                "データなし (0件)".to_string()
+            } else {
+                "No data (0)".to_string()
+            },
+            "-".to_string(),
+        )
+    };
 
     let gen_ts = report.generated_at.format("%Y-%m-%d %H:%M UTC");
     let redact_badge = if report.redacted {
@@ -263,6 +300,11 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
       <div class="kpi-val">{recharged_tok}</div>
       <div class="kpi-sub">{expiry_count} events | {warnings} skipped lines</div>
     </div>
+    <div class="card">
+      <div class="kpi-label">{k_cold}</div>
+      <div class="kpi-val">{ft_val}</div>
+      <div class="kpi-sub">{ft_sub}</div>
+    </div>
   </div>
 
   <section>
@@ -291,6 +333,11 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
   </section>
 
   <section>
+    <h2>{s_cold}</h2>
+    {cold_start_svg}
+  </section>
+
+  <section>
     <h2>{s_models}</h2>
     <div class="table-wrap">
       <table>
@@ -314,7 +361,7 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
     <h2>{s_sessions}</h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Agent</th><th>Session</th><th>Model</th><th class="num">Turns</th><th class="num">Uncached</th><th class="num">Cache Hit</th><th class="num">Expiries</th><th class="num">Re-billed</th></tr></thead>
+        <thead><tr><th>Agent</th><th>Session</th><th>Model</th><th class="num">Turns</th><th class="num">Uncached</th><th class="num">First Turn</th><th class="num">Cache Hit</th><th class="num">Expiries</th><th class="num">Re-billed</th></tr></thead>
         <tbody>{session_rows}</tbody>
       </table>
     </div>
@@ -345,6 +392,16 @@ footer {{ text-align: center; color: var(--muted); font-size: 0.78rem; margin-to
         recharged_tok = fmt_num(report.profile.total_recharged_tokens),
         expiry_count = report.profile.cache_expiries.len(),
         warnings = report.profile.parse_warnings,
+        k_cold = if is_ja {
+            "初回ターン実測 (中央値)"
+        } else {
+            "First-Turn Measured (Median)"
+        },
+        s_cold = if is_ja {
+            "初回ターン (コールドスタート) 日別推移"
+        } else {
+            "Daily First-Turn (Cold-Start) Input Trend"
+        },
     )
 }
 
@@ -469,6 +526,93 @@ fn build_daily_chart_svg(report: &CombinedReport, is_ja: bool) -> String {
     )
 }
 
+fn build_daily_first_turn_svg(report: &CombinedReport, is_ja: bool) -> String {
+    let mut days: Vec<_> = report
+        .profile
+        .by_day
+        .iter()
+        .filter(|d| d.first_turn_stats.count > 0)
+        .rev()
+        .take(14)
+        .collect();
+    days.reverse();
+    if days.is_empty() {
+        return format!(
+            r#"<p class="muted">{}</p>"#,
+            if is_ja {
+                "初回ターン実測データがありません (0件)。"
+            } else {
+                "No first-turn measured data (0)."
+            }
+        );
+    }
+
+    let width: f64 = 820.0;
+    let height: f64 = 210.0;
+    let pad_l = 44.0;
+    let pad_r = 20.0;
+    let pad_t = 24.0;
+    let pad_b = 44.0;
+    let plot_w = width - pad_l - pad_r;
+    let plot_h = height - pad_t - pad_b;
+
+    let max_med = days
+        .iter()
+        .map(|d| d.first_turn_stats.median)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+
+    let n = days.len() as f64;
+    let slot_w = plot_w / n;
+    let bar_w = (slot_w * 0.56).clamp(10.0, 44.0);
+    let base_y = pad_t + plot_h;
+
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        r#"<rect x="{pad_l}" y="4" width="10" height="10" rx="2" fill="var(--accent)"/>
+<text x="{lx}" y="13" fill="currentColor" font-size="11">{lbl}</text>
+<line x1="{pad_l}" y1="{base_y}" x2="{x2}" y2="{base_y}" stroke="var(--border)" stroke-width="1"/>"#,
+        lx = pad_l + 15.0,
+        lbl = if is_ja {
+            "初回ターン中央値 (input_tokens)"
+        } else {
+            "First-Turn Median (input_tokens)"
+        },
+        x2 = width - pad_r
+    );
+
+    for (i, d) in days.iter().enumerate() {
+        let ft = &d.first_turn_stats;
+        let cx = pad_l + slot_w * (i as f64 + 0.5);
+        let x = cx - bar_w / 2.0;
+        let h = ((ft.median as f64 / max_med) * plot_h).max(2.0);
+        let y = base_y - h;
+        let _ = writeln!(
+            body,
+            r#"<rect x="{x:.1}" y="{y:.1}" width="{bar_w:.1}" height="{h:.1}" rx="3" fill="var(--accent)"><title>{date}: median {med} / avg {avg} / min {min} (n={cnt})</title></rect>
+<text x="{cx:.1}" y="{vy:.1}" text-anchor="middle" fill="currentColor" font-size="9">{val}</text>
+<text x="{cx:.1}" y="{ly:.1}" text-anchor="middle" fill="var(--muted)" font-size="10">{short_date}</text>
+<text x="{cx:.1}" y="{ny:.1}" text-anchor="middle" fill="var(--muted)" font-size="9">n={cnt}</text>"#,
+            date = esc(&d.date),
+            med = fmt_num(ft.median),
+            avg = fmt_num(ft.avg),
+            min = fmt_num(ft.min),
+            cnt = ft.count,
+            vy = (y - 4.0).max(16.0),
+            val = esc(&fmt_compact_k(ft.median)),
+            ly = base_y + 15.0,
+            short_date = esc(d.date.get(5..).unwrap_or(&d.date)),
+            ny = base_y + 29.0
+        );
+    }
+
+    format!(
+        r#"<svg viewBox="0 0 {width} {height}" role="img" aria-label="Daily first-turn cold-start tokens">{body}</svg>"#
+    )
+}
+
 fn short_id(id: &str) -> String {
     if id.len() > 14 {
         format!("{}…", &id[..13])
@@ -532,6 +676,77 @@ pub fn render_compare_html(cmp: &CompareReport, lang: Lang) -> String {
         );
     }
 
+    let ft = &cmp.first_turn;
+    let ft_section = {
+        let heading = if is_ja {
+            format!(
+                "初回ターン実測 (コールドスタート: Before 以前 {} 件 vs After 以降 {} 件)",
+                ft.before.count, ft.after.count
+            )
+        } else {
+            format!(
+                "First-Turn Measured (Cold Start: <= Before {} vs >= After {} sessions)",
+                ft.before.count, ft.after.count
+            )
+        };
+        if ft.before.count == 0 && ft.after.count == 0 {
+            let empty_msg = if is_ja { "データなし (0件)" } else { "No data (0)" };
+            format!(r#"<section><h2>{}</h2><p class="kpi-sub">{empty_msg}</p></section>"#, esc(&heading))
+        } else {
+            let fmt_side = |count: usize, v: u64| -> String {
+                if count > 0 {
+                    format!("{} tok", fmt_num(v))
+                } else if is_ja {
+                    "データなし (0件)".to_string()
+                } else {
+                    "No data (0)".to_string()
+                }
+            };
+            let fmt_d = |d: Option<&crate::core::models::MetricDelta>| -> (&'static str, String) {
+                match d {
+                    Some(m) => (
+                        if m.delta <= 0 { "good" } else { "bad" },
+                        format!("{} tok ({:+.1}%)", fmt_signed(m.delta), m.delta_pct),
+                    ),
+                    None => ("", "-".to_string()),
+                }
+            };
+            let (mc, md) = fmt_d(ft.median_delta.as_ref());
+            let (ac, ad) = fmt_d(ft.avg_delta.as_ref());
+            let (nc, nd) = fmt_d(ft.min_delta.as_ref());
+            let (l_med, l_avg, l_min) = if is_ja {
+                ("中央値 (Median)", "平均値 (Avg)", "最小値 (Min)")
+            } else {
+                ("Median", "Average", "Minimum")
+            };
+            format!(
+                r#"<section>
+    <h2>{heading}</h2>
+    <table>
+      <thead><tr><th>Metric</th><th class="num">Before ({bc})</th><th class="num">After ({ac_cnt})</th><th class="num">Delta</th></tr></thead>
+      <tbody>
+        <tr><td>{l_med}</td><td class="num">{bm}</td><td class="num">{am}</td><td class="num {mc}">{md}</td></tr>
+        <tr><td>{l_avg}</td><td class="num">{ba}</td><td class="num">{aa}</td><td class="num {ac}">{ad}</td></tr>
+        <tr><td>{l_min}</td><td class="num">{bn}</td><td class="num">{an}</td><td class="num {nc}">{nd}</td></tr>
+      </tbody>
+    </table>
+  </section>"#,
+                heading = esc(&heading),
+                bc = ft.before.count,
+                ac_cnt = ft.after.count,
+                bm = esc(&fmt_side(ft.before.count, ft.before.median)),
+                am = esc(&fmt_side(ft.after.count, ft.after.median)),
+                ba = esc(&fmt_side(ft.before.count, ft.before.avg)),
+                aa = esc(&fmt_side(ft.after.count, ft.after.avg)),
+                bn = esc(&fmt_side(ft.before.count, ft.before.min)),
+                an = esc(&fmt_side(ft.after.count, ft.after.min)),
+                md = esc(&md),
+                ad = esc(&ad),
+                nd = esc(&nd),
+            )
+        }
+    };
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="{html_lang}">
@@ -590,6 +805,7 @@ td.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace
       <div class="kpi-sub">{e_b} → {e_a} events</div>
     </div>
   </div>
+  {ft_section}
   <section>
     <h2>{s_cat}</h2>
     <table><thead><tr><th>Category</th><th class="num">Before</th><th class="num">After</th><th class="num">Delta</th></tr></thead><tbody>{cat_rows}</tbody></table>

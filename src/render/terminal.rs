@@ -234,10 +234,24 @@ pub fn render_profile(report: &ProfileReport, lang: Lang) -> String {
             );
             let _ = writeln!(
                 out,
-                "キャッシュ失効検出: {} 件 (再課金計: {} tok)\n",
+                "キャッシュ失効検出: {} 件 (再課金計: {} tok)",
                 report.cache_expiries.len(),
                 fmt_num(report.total_recharged_tokens)
             );
+            if report.first_turn_stats.count > 0 {
+                let ft = &report.first_turn_stats;
+                let _ = writeln!(
+                    out,
+                    "初回ターン実測 (コールドスタート): 中央値 {} tok | 平均 {} tok | 最小 {} tok | 最大 {} tok ({} セッション)\n",
+                    fmt_num(ft.median),
+                    fmt_num(ft.avg),
+                    fmt_num(ft.min),
+                    fmt_num(ft.max),
+                    ft.count
+                );
+            } else {
+                let _ = writeln!(out, "初回ターン実測 (コールドスタート): データなし (0件)\n");
+            }
         }
         Lang::En => {
             let _ = writeln!(
@@ -263,10 +277,24 @@ pub fn render_profile(report: &ProfileReport, lang: Lang) -> String {
             );
             let _ = writeln!(
                 out,
-                "Cache expiry events: {} (re-billed total: {} tok)\n",
+                "Cache expiry events: {} (re-billed total: {} tok)",
                 report.cache_expiries.len(),
                 fmt_num(report.total_recharged_tokens)
             );
+            if report.first_turn_stats.count > 0 {
+                let ft = &report.first_turn_stats;
+                let _ = writeln!(
+                    out,
+                    "First-turn measured (cold start): median {} tok | avg {} tok | min {} tok | max {} tok ({} sessions)\n",
+                    fmt_num(ft.median),
+                    fmt_num(ft.avg),
+                    fmt_num(ft.min),
+                    fmt_num(ft.max),
+                    ft.count
+                );
+            } else {
+                let _ = writeln!(out, "First-turn measured (cold start): No data (0)\n");
+            }
         }
     }
 
@@ -306,15 +334,25 @@ pub fn render_profile(report: &ProfileReport, lang: Lang) -> String {
             }
         );
         for d in report.by_day.iter().rev().take(14).rev() {
+            let cold = if d.first_turn_stats.count > 0 {
+                format!(
+                    "{} (n={})",
+                    fmt_compact_k(d.first_turn_stats.median),
+                    d.first_turn_stats.count
+                )
+            } else {
+                "-".to_string()
+            };
             let _ = writeln!(
                 out,
-                "  {}  turns:{:>4}  uncached:{:>10}  cache:{:>11}  hit:{:>5.1}%  exp:{}",
+                "  {}  turns:{:>4}  uncached:{:>10}  cache:{:>11}  hit:{:>5.1}%  exp:{:<2}  cold: {}",
                 d.date,
                 d.totals.turns,
                 fmt_num(d.totals.uncached_input),
                 fmt_num(d.totals.cache_read),
                 d.cache_hit_rate,
-                d.cache_expiry_count
+                d.cache_expiry_count,
+                cold
             );
         }
         let _ = writeln!(out);
@@ -355,13 +393,18 @@ pub fn render_profile(report: &ProfileReport, lang: Lang) -> String {
             }
         );
         for s in report.worst_sessions.iter().take(5) {
+            let cold = s
+                .first_turn_input_tokens
+                .map(fmt_compact_k)
+                .unwrap_or_else(|| "-".to_string());
             let _ = writeln!(
                 out,
-                "  {:<11} {:<16} {:<20} uncached:{:>9}  hit:{:>5.1}%  exp:{}",
+                "  {:<11} {:<16} {:<20} uncached:{:>9}  cold:{:>6}  hit:{:>5.1}%  exp:{}",
                 s.agent.display_name(),
                 truncate(&s.session_id, 16),
                 truncate(&s.primary_model, 20),
                 fmt_num(s.totals.uncached_input),
+                cold,
                 s.cache_hit_rate,
                 s.cache_expiry_count
             );
@@ -391,9 +434,21 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
                 fmt_num(report.profile.totals.output),
                 report.profile.cache_hit_rate
             );
+            let ft_line = if report.profile.first_turn_stats.count > 0 {
+                let ft = &report.profile.first_turn_stats;
+                format!(
+                    "初回ターン実測: 中央値 {} / 平均 {} / 最小 {} tok ({} 件)",
+                    fmt_num(ft.median),
+                    fmt_num(ft.avg),
+                    fmt_num(ft.min),
+                    ft.count
+                )
+            } else {
+                "初回ターン実測: データなし (0件)".to_string()
+            };
             let _ = writeln!(
                 out,
-                "セッション: {} 件 ({} ターン) | キャッシュ失効: {} 件 (再課金 {} tok)\n",
+                "セッション: {} 件 ({} ターン) | キャッシュ失効: {} 件 (再課金 {} tok) | {ft_line}\n",
                 report.profile.sessions_in_window,
                 fmt_num(report.profile.totals.turns),
                 report.profile.cache_expiries.len(),
@@ -417,9 +472,21 @@ pub fn render_summary(report: &CombinedReport, lang: Lang) -> String {
                 fmt_num(report.profile.totals.output),
                 report.profile.cache_hit_rate
             );
+            let ft_line = if report.profile.first_turn_stats.count > 0 {
+                let ft = &report.profile.first_turn_stats;
+                format!(
+                    "First-turn: median {} / avg {} / min {} tok ({} sessions)",
+                    fmt_num(ft.median),
+                    fmt_num(ft.avg),
+                    fmt_num(ft.min),
+                    ft.count
+                )
+            } else {
+                "First-turn: No data (0)".to_string()
+            };
             let _ = writeln!(
                 out,
-                "Sessions: {} ({} turns) | Cache expiries: {} (re-billed {} tok)\n",
+                "Sessions: {} ({} turns) | Cache expiries: {} (re-billed {} tok) | {ft_line}\n",
                 report.profile.sessions_in_window,
                 fmt_num(report.profile.totals.turns),
                 report.profile.cache_expiries.len(),
@@ -591,6 +658,110 @@ pub fn render_compare(cmp: &CompareReport, lang: Lang) -> String {
                 fmt_num(cmp.recharged_tokens.after.max(0) as u64),
                 fmt_signed(cmp.recharged_tokens.delta)
             );
+        }
+    }
+
+    let ft = &cmp.first_turn;
+    match lang {
+        Lang::Ja => {
+            let _ = writeln!(
+                out,
+                "[初回ターン実測 (コールドスタート: Before 以前 {} 件 vs After 以降 {} 件)]",
+                ft.before.count, ft.after.count
+            );
+            if ft.before.count == 0 && ft.after.count == 0 {
+                let _ = writeln!(out, "  データなし (0件)\n");
+            } else {
+                let before_str = |v: u64| {
+                    if ft.before.count > 0 {
+                        format!("{} tok", fmt_num(v))
+                    } else {
+                        "データなし (0件)".to_string()
+                    }
+                };
+                let after_str = |v: u64| {
+                    if ft.after.count > 0 {
+                        format!("{} tok", fmt_num(v))
+                    } else {
+                        "データなし (0件)".to_string()
+                    }
+                };
+                let delta_str = |d: Option<&crate::core::models::MetricDelta>| match d {
+                    Some(m) => format!(" ({}, {:+.1}%)", fmt_signed(m.delta), m.delta_pct),
+                    None => String::new(),
+                };
+                let _ = writeln!(
+                    out,
+                    "  中央値: {} -> {}{}",
+                    before_str(ft.before.median),
+                    after_str(ft.after.median),
+                    delta_str(ft.median_delta.as_ref())
+                );
+                let _ = writeln!(
+                    out,
+                    "  平均値: {} -> {}{}",
+                    before_str(ft.before.avg),
+                    after_str(ft.after.avg),
+                    delta_str(ft.avg_delta.as_ref())
+                );
+                let _ = writeln!(
+                    out,
+                    "  最小値: {} -> {}{}\n",
+                    before_str(ft.before.min),
+                    after_str(ft.after.min),
+                    delta_str(ft.min_delta.as_ref())
+                );
+            }
+        }
+        Lang::En => {
+            let _ = writeln!(
+                out,
+                "[First-Turn Measured (Cold Start: <= Before {} sessions vs >= After {} sessions)]",
+                ft.before.count, ft.after.count
+            );
+            if ft.before.count == 0 && ft.after.count == 0 {
+                let _ = writeln!(out, "  No data (0)\n");
+            } else {
+                let before_str = |v: u64| {
+                    if ft.before.count > 0 {
+                        format!("{} tok", fmt_num(v))
+                    } else {
+                        "No data (0)".to_string()
+                    }
+                };
+                let after_str = |v: u64| {
+                    if ft.after.count > 0 {
+                        format!("{} tok", fmt_num(v))
+                    } else {
+                        "No data (0)".to_string()
+                    }
+                };
+                let delta_str = |d: Option<&crate::core::models::MetricDelta>| match d {
+                    Some(m) => format!(" ({}, {:+.1}%)", fmt_signed(m.delta), m.delta_pct),
+                    None => String::new(),
+                };
+                let _ = writeln!(
+                    out,
+                    "  Median: {} -> {}{}",
+                    before_str(ft.before.median),
+                    after_str(ft.after.median),
+                    delta_str(ft.median_delta.as_ref())
+                );
+                let _ = writeln!(
+                    out,
+                    "  Avg:    {} -> {}{}",
+                    before_str(ft.before.avg),
+                    after_str(ft.after.avg),
+                    delta_str(ft.avg_delta.as_ref())
+                );
+                let _ = writeln!(
+                    out,
+                    "  Min:    {} -> {}{}\n",
+                    before_str(ft.before.min),
+                    after_str(ft.after.min),
+                    delta_str(ft.min_delta.as_ref())
+                );
+            }
         }
     }
 
@@ -806,6 +977,16 @@ pub fn fmt_signed(n: i64) -> String {
         format!("-{}", fmt_num(n.unsigned_abs()))
     } else {
         "0".to_string()
+    }
+}
+
+pub fn fmt_compact_k(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
 

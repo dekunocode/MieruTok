@@ -7,7 +7,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20GPUI%200.3.0-orange?style=flat-square)
-![Version](https://img.shields.io/badge/Version-v0.1.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v0.2.0-2ea44f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -24,10 +24,11 @@
   - 自动检测多目录重复注册的 **重复 Skill** 以及冗长的 **`description`（>120 tok）**。
 - **真实会话日志分析（Session Profiler）**
   - 流式解析本地 JSONL 会话日志，统计未缓存输入、缓存命中读取、输出 Token、缓存命中率、**缓存过期重新计费事件** 以及输出膨胀的工具调用。
+  - 提取各会话 **首轮（冷启动）实测 `input_tokens`**，统计中位数、平均值、最小值、最大值及每日冷启动趋势。
 - **安全预设切换与 Before/After 对比**
   - 通过 `~/.config/mierutok/presets.toml` 管理可编辑预设（`minimal` / `dev` / `web` / `full`）。
   - 支持 `--dry-run` 预演差异、应用前自动备份（`backup-initial` ＋ 时间戳备份）、MCP 无损暂存（`mcp-stash.json`）以及一键还原。
-  - 保存命名快照并生成 Before/After 差异报告（终端、GUI、独立 HTML）。
+  - 保存命名快照并生成 Before/After 差异报告（终端、GUI、独立 HTML），同时展示固定成本估算差异与按快照时间分界的 **首轮实测 Token 前后对比**。
 - **隐私优先・默认路径脱敏**
   - 所有配置与日志分析均在本地完成，绝不上传任何本地文件或日志内容（仅在检查更新时访问 GitHub Releases API，且可在底部状态栏随时开关自动检查）。
   - 默认将本地路径中的用户名脱敏为 `~` / `<user>`，方便安全地分享截图与 HTML 报告。
@@ -44,7 +45,7 @@
 
 ## 下载与使用
 
-前往 [GitHub Releases（最新版本）](https://github.com/dekunocode/MieruTok/releases/latest) 下载 `MieruTok-v0.1.0-windows-x64.zip` 并解压到任意文件夹。
+前往 [GitHub Releases（最新版本）](https://github.com/dekunocode/MieruTok/releases/latest) 下载 `MieruTok-v0.2.0-windows-x64.zip` 并解压到任意文件夹。
 
 - **桌面应用**: 双击运行 `mierutok-gui.exe`，启动后自动异步扫描本地配置与近期会话日志。
 - **命令行**: 直接运行 `mierutok.exe` 或将其目录加入 `PATH`。

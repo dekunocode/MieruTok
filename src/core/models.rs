@@ -200,12 +200,52 @@ impl TokenTotals {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstTurnStats {
+    pub count: usize,
+    pub median: u64,
+    pub avg: u64,
+    pub min: u64,
+    pub max: u64,
+}
+
+impl FirstTurnStats {
+    pub fn from_samples(samples: &[u64]) -> Self {
+        if samples.is_empty() {
+            return Self::default();
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let count = sorted.len();
+        let min = sorted[0];
+        let max = sorted[count - 1];
+        let sum: u128 = sorted.iter().map(|&v| u128::from(v)).sum();
+        let avg = ((sum + (count as u128 / 2)) / count as u128) as u64;
+        let median = if count % 2 == 1 {
+            sorted[count / 2]
+        } else {
+            let a = u128::from(sorted[count / 2 - 1]);
+            let b = u128::from(sorted[count / 2]);
+            ((a + b) / 2) as u64
+        };
+        Self {
+            count,
+            median,
+            avg,
+            min,
+            max,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyStats {
     pub date: String,
     pub totals: TokenTotals,
     pub cache_hit_rate: f64,
     pub cache_expiry_count: u64,
+    #[serde(default)]
+    pub first_turn_stats: FirstTurnStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +254,8 @@ pub struct ModelStats {
     pub model: String,
     pub totals: TokenTotals,
     pub cache_hit_rate: f64,
+    #[serde(default)]
+    pub first_turn_stats: FirstTurnStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +289,8 @@ pub struct SessionSummary {
     pub cache_hit_rate: f64,
     pub cache_expiry_count: u64,
     pub recharged_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +300,8 @@ pub struct ProfileReport {
     pub sessions_in_window: usize,
     pub totals: TokenTotals,
     pub cache_hit_rate: f64,
+    #[serde(default)]
+    pub first_turn_stats: FirstTurnStats,
     pub by_agent: Vec<ModelStats>,
     pub by_model: Vec<ModelStats>,
     pub by_day: Vec<DailyStats>,
@@ -263,6 +309,8 @@ pub struct ProfileReport {
     pub cache_expiries: Vec<CacheExpiryEvent>,
     pub total_recharged_tokens: u64,
     pub worst_sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    pub recent_sessions: Vec<SessionSummary>,
     pub used_skills: BTreeSet<String>,
     pub parse_warnings: u64,
     pub elapsed_ms: u64,
@@ -356,6 +404,43 @@ pub struct CategoryDelta {
     pub delta_tokens: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FirstTurnCompare {
+    pub before: FirstTurnStats,
+    pub after: FirstTurnStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_delta: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_delta: Option<MetricDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_delta: Option<MetricDelta>,
+}
+
+impl FirstTurnCompare {
+    pub fn from_stats(before: FirstTurnStats, after: FirstTurnStats) -> Self {
+        if before.count > 0 && after.count > 0 {
+            let median_delta = Some(MetricDelta::from_u64(before.median, after.median));
+            let avg_delta = Some(MetricDelta::from_u64(before.avg, after.avg));
+            let min_delta = Some(MetricDelta::from_u64(before.min, after.min));
+            Self {
+                before,
+                after,
+                median_delta,
+                avg_delta,
+                min_delta,
+            }
+        } else {
+            Self {
+                before,
+                after,
+                median_delta: None,
+                avg_delta: None,
+                min_delta: None,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompareReport {
     pub before_label: String,
@@ -372,6 +457,8 @@ pub struct CompareReport {
     pub cache_hit_rate_delta_pts: f64,
     pub cache_expiry_count: MetricDelta,
     pub recharged_tokens: MetricDelta,
+    #[serde(default)]
+    pub first_turn: FirstTurnCompare,
     pub by_category: Vec<CategoryDelta>,
     pub changed_items: Vec<CategoryDelta>,
 }

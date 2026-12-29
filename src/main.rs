@@ -4,10 +4,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use mierutok::core::audit::run_audit;
-use mierutok::core::compare::compare_snapshots;
+use mierutok::core::compare::compare_snapshots_with_sessions;
 use mierutok::core::models::Lang;
 use mierutok::core::preset::{apply_preset, init_presets, load_presets, plan_preset, restore_backup};
-use mierutok::core::profile::run_profile;
+use mierutok::core::profile::{collect_session_first_turns, run_profile};
 use mierutok::core::snapshot::{load_snapshot, save_snapshot};
 use mierutok::core::{ScanConfig, build_combined_report, default_state_dir};
 use mierutok::render::{html, json, terminal};
@@ -240,7 +240,8 @@ fn main() {
         }) => {
             let b = load_snapshot(&before, &state_dir).unwrap_or_else(|e| die(&e));
             let a = load_snapshot(&after, &state_dir).unwrap_or_else(|e| die(&e));
-            let cmp = compare_snapshots(&b, &a);
+            let sessions = collect_session_first_turns(&cfg);
+            let cmp = compare_snapshots_with_sessions(&b, &a, &sessions);
             if let Some(out_path) = out {
                 write_html_file(&html::render_compare_html(&cmp, lang), &out_path, open);
             }

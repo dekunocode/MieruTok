@@ -1,6 +1,6 @@
 use crate::core::models::{
-    AgentKind, CacheExpiryEvent, DailyStats, ModelStats, ProfileReport, SessionSummary,
-    TokenTotals, ToolStats,
+    AgentKind, CacheExpiryEvent, DailyStats, FirstTurnStats, ModelStats, ProfileReport,
+    SessionSummary, TokenTotals, ToolStats,
 };
 use crate::core::redact::redact_path;
 use crate::core::ScanConfig;
@@ -125,6 +125,8 @@ struct SessionAcc {
     prev_ts: Option<DateTime<Utc>>,
     prev_total_in: u64,
     prev_cache_read: u64,
+    first_cold_input: Option<u64>,
+    first_any_input: Option<u64>,
 }
 
 impl SessionAcc {
@@ -142,6 +144,8 @@ impl SessionAcc {
             prev_ts: None,
             prev_total_in: 0,
             prev_cache_read: 0,
+            first_cold_input: None,
+            first_any_input: None,
         }
     }
 
@@ -190,6 +194,16 @@ impl SessionAcc {
 
         if !in_window {
             return;
+        }
+
+        let total_in = uncached.saturating_add(cache_read);
+        if total_in > 0 {
+            if cache_read == 0 && !is_expiry && self.first_cold_input.is_none() {
+                self.first_cold_input = Some(total_in);
+            }
+            if self.first_any_input.is_none() {
+                self.first_any_input = Some(total_in);
+            }
         }
 
         if let Some(t) = ts {
@@ -256,6 +270,7 @@ impl SessionAcc {
             cache_hit_rate,
             cache_expiry_count: self.cache_expiry_count,
             recharged_tokens: self.recharged_tokens,
+            first_turn_input_tokens: self.first_cold_input.or(self.first_any_input),
         }
     }
 }
@@ -297,13 +312,11 @@ pub fn run_profile(config: &ScanConfig) -> ProfileReport {
     run_profile_at(config, Utc::now())
 }
 
-pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport {
-    let start = Instant::now();
-    let cutoff = if config.days > 0 {
-        Some(now - Duration::days(i64::from(config.days)))
-    } else {
-        None
-    };
+fn scan_sessions(
+    config: &ScanConfig,
+    cutoff: Option<DateTime<Utc>>,
+    first_turn_only: bool,
+) -> (ProfileAggregator, Vec<SessionSummary>, usize) {
     let mtime_cutoff = cutoff.map(|c| {
         let secs = (c - Duration::days(2)).timestamp().max(0) as u64;
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
@@ -324,9 +337,14 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
             continue;
         }
         sessions_scanned += 1;
-        if let Some(summary) =
-            parse_antigravity_session(&session_id, &path, config, cutoff, &mut agg)
-        {
+        if let Some(summary) = parse_antigravity_session(
+            &session_id,
+            &path,
+            config,
+            cutoff,
+            first_turn_only,
+            &mut agg,
+        ) {
             sessions.push(summary);
         }
     }
@@ -341,7 +359,9 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
             continue;
         }
         sessions_scanned += 1;
-        if let Some(summary) = parse_codex_session(&session_id, &path, config, cutoff, &mut agg) {
+        if let Some(summary) =
+            parse_codex_session(&session_id, &path, config, cutoff, first_turn_only, &mut agg)
+        {
             sessions.push(summary);
         }
     }
@@ -356,21 +376,73 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
             continue;
         }
         sessions_scanned += 1;
-        if let Some(summary) = parse_claude_session(&session_id, &path, config, cutoff, &mut agg) {
+        if let Some(summary) =
+            parse_claude_session(&session_id, &path, config, cutoff, first_turn_only, &mut agg)
+        {
             sessions.push(summary);
         }
     }
 
+    (agg, sessions, sessions_scanned)
+}
+
+/// Collects `(started_at, first_turn_input_tokens)` across all available local sessions
+/// for timestamp-boundary Before/After snapshot comparison.
+pub fn collect_session_first_turns(config: &ScanConfig) -> Vec<(DateTime<Utc>, u64)> {
+    let (_, sessions, _) = scan_sessions(config, None, true);
+    sessions
+        .into_iter()
+        .filter_map(|s| Some((s.started_at?, s.first_turn_input_tokens?)))
+        .collect()
+}
+
+pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport {
+    let start = Instant::now();
+    let cutoff = if config.days > 0 {
+        Some(now - Duration::days(i64::from(config.days)))
+    } else {
+        None
+    };
+
+    let (mut agg, mut sessions, sessions_scanned) = scan_sessions(config, cutoff, false);
     let sessions_in_window = sessions.len();
+
+    let mut all_first_turns: Vec<u64> = Vec::new();
+    let mut agent_first_turns: BTreeMap<AgentKind, Vec<u64>> = BTreeMap::new();
+    let mut model_first_turns: BTreeMap<(AgentKind, String), Vec<u64>> = BTreeMap::new();
+    let mut day_first_turns: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+
+    for s in &sessions {
+        if let Some(ft) = s.first_turn_input_tokens {
+            all_first_turns.push(ft);
+            agent_first_turns.entry(s.agent).or_default().push(ft);
+            model_first_turns
+                .entry((s.agent, s.primary_model.clone()))
+                .or_default()
+                .push(ft);
+            if let Some(started) = s.started_at {
+                let day_key = started.format("%Y-%m-%d").to_string();
+                day_first_turns.entry(day_key).or_default().push(ft);
+            }
+        }
+    }
+    let first_turn_stats = FirstTurnStats::from_samples(&all_first_turns);
 
     let mut by_agent: Vec<ModelStats> = agg
         .by_agent
         .into_iter()
-        .map(|(agent, totals)| ModelStats {
-            agent,
-            model: agent.display_name().to_string(),
-            cache_hit_rate: totals.cache_hit_rate(),
-            totals,
+        .map(|(agent, totals)| {
+            let ft = agent_first_turns
+                .get(&agent)
+                .map(|v| FirstTurnStats::from_samples(v))
+                .unwrap_or_default();
+            ModelStats {
+                agent,
+                model: agent.display_name().to_string(),
+                cache_hit_rate: totals.cache_hit_rate(),
+                totals,
+                first_turn_stats: ft,
+            }
         })
         .collect();
     by_agent.sort_by_key(|a| std::cmp::Reverse(a.totals.uncached_input));
@@ -378,11 +450,18 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
     let mut by_model: Vec<ModelStats> = agg
         .by_model
         .into_iter()
-        .map(|((agent, model), totals)| ModelStats {
-            agent,
-            model,
-            cache_hit_rate: totals.cache_hit_rate(),
-            totals,
+        .map(|((agent, model), totals)| {
+            let ft = model_first_turns
+                .get(&(agent, model.clone()))
+                .map(|v| FirstTurnStats::from_samples(v))
+                .unwrap_or_default();
+            ModelStats {
+                agent,
+                model,
+                cache_hit_rate: totals.cache_hit_rate(),
+                totals,
+                first_turn_stats: ft,
+            }
         })
         .collect();
     by_model.sort_by_key(|m| std::cmp::Reverse(m.totals.uncached_input));
@@ -390,11 +469,18 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
     let by_day: Vec<DailyStats> = agg
         .by_day
         .into_iter()
-        .map(|(date, acc)| DailyStats {
-            date,
-            cache_hit_rate: acc.totals.cache_hit_rate(),
-            totals: acc.totals,
-            cache_expiry_count: acc.cache_expiry_count,
+        .map(|(date, acc)| {
+            let ft = day_first_turns
+                .get(&date)
+                .map(|v| FirstTurnStats::from_samples(v))
+                .unwrap_or_default();
+            DailyStats {
+                date,
+                cache_hit_rate: acc.totals.cache_hit_rate(),
+                totals: acc.totals,
+                cache_expiry_count: acc.cache_expiry_count,
+                first_turn_stats: ft,
+            }
         })
         .collect();
 
@@ -421,6 +507,16 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
     agg.cache_expiries
         .sort_by_key(|e| std::cmp::Reverse(e.recharged_tokens));
 
+    // Recent sessions ranked by started_at descending
+    let mut recent_sessions = sessions.clone();
+    recent_sessions.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.ended_at.cmp(&a.ended_at))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    recent_sessions.truncate(20);
+
     // Worst sessions ranked by uncached input + recharged tokens
     sessions.sort_by(|a, b| {
         b.totals
@@ -439,6 +535,7 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
         sessions_in_window,
         totals: agg.totals,
         cache_hit_rate,
+        first_turn_stats,
         by_agent,
         by_model,
         by_day,
@@ -446,6 +543,7 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
         cache_expiries: agg.cache_expiries,
         total_recharged_tokens: agg.total_recharged_tokens,
         worst_sessions: sessions,
+        recent_sessions,
         used_skills: agg.used_skills,
         parse_warnings: agg.parse_warnings,
         elapsed_ms,
@@ -553,6 +651,7 @@ fn parse_antigravity_session(
     path: &Path,
     config: &ScanConfig,
     cutoff: Option<DateTime<Utc>>,
+    first_turn_only: bool,
     agg: &mut ProfileAggregator,
 ) -> Option<SessionSummary> {
     let file = File::open(path).ok()?;
@@ -585,7 +684,8 @@ fn parse_antigravity_session(
             continue;
         }
         let is_planner = trimmed.contains("\"PLANNER_RESPONSE\"");
-        let is_generic = !is_planner
+        let is_generic = !first_turn_only
+            && !is_planner
             && in_window_session
             && !pending_tools.is_empty()
             && trimmed.contains("\"GENERIC\"");
@@ -613,6 +713,12 @@ fn parse_antigravity_session(
             let turn_counted = session.totals.turns > before_turns;
             if turn_counted {
                 in_window_session = true;
+            }
+            if first_turn_only {
+                if session.started_at.is_some() && session.first_cold_input.is_some() {
+                    break;
+                }
+                continue;
             }
 
             pending_tools.clear();
@@ -659,6 +765,7 @@ fn parse_codex_session(
     path: &Path,
     config: &ScanConfig,
     cutoff: Option<DateTime<Utc>>,
+    first_turn_only: bool,
     agg: &mut ProfileAggregator,
 ) -> Option<SessionSummary> {
     let file = File::open(path).ok()?;
@@ -692,7 +799,11 @@ fn parse_codex_session(
             agg.parse_warnings += 1;
             continue;
         }
-        if !trimmed.contains("\"token_count\"")
+        if first_turn_only {
+            if !trimmed.contains("\"token_count\"") {
+                continue;
+            }
+        } else if !trimmed.contains("\"token_count\"")
             && !trimmed.contains("\"thread_settings_applied\"")
             && !trimmed.contains("\"turn_context\"")
             && !trimmed.contains("_tool_call")
@@ -775,6 +886,12 @@ fn parse_codex_session(
                                 cutoff,
                                 agg,
                             );
+                            if first_turn_only
+                                && session.started_at.is_some()
+                                && session.first_cold_input.is_some()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -838,6 +955,7 @@ fn parse_claude_session(
     path: &Path,
     config: &ScanConfig,
     cutoff: Option<DateTime<Utc>>,
+    first_turn_only: bool,
     agg: &mut ProfileAggregator,
 ) -> Option<SessionSummary> {
     let file = File::open(path).ok()?;
@@ -903,7 +1021,16 @@ fn parse_claude_session(
                 let uncached = raw_in.saturating_add(cache_create);
                 if uncached > 0 || cache_read > 0 || output > 0 {
                     session.record_turn(ts, model, uncached, cache_read, output, cutoff, agg);
+                    if first_turn_only
+                        && session.started_at.is_some()
+                        && session.first_cold_input.is_some()
+                    {
+                        break;
+                    }
                 }
+            }
+            if first_turn_only {
+                continue;
             }
             if let Some(blocks) = msg
                 .and_then(|m| m.get("content"))

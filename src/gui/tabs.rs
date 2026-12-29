@@ -1,9 +1,11 @@
 use crate::gui::theme::Theme;
 use crate::gui::view::MieruTokView;
 use gpui::{Context, FontWeight, Hsla, SharedString, div, prelude::*, px};
-use mierutok::core::models::{AgentKind, CostCategory, GroupCostSummary, Lang, Severity};
+use mierutok::core::models::{
+    AgentKind, CostCategory, FirstTurnCompare, GroupCostSummary, Lang, MetricDelta, Severity,
+};
 use mierutok::core::prescribe::fmt_num;
-use mierutok::render::terminal::fmt_signed;
+use mierutok::render::terminal::{fmt_compact_k, fmt_signed};
 
 // ============================================================================
 // Tab 1: Overview
@@ -564,6 +566,22 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
         .unwrap_or(1)
         .max(1) as f32;
 
+    let mut cold_daily_slice: Vec<_> = prof
+        .by_day
+        .iter()
+        .filter(|d| d.first_turn_stats.count > 0)
+        .rev()
+        .take(14)
+        .collect();
+    cold_daily_slice.reverse();
+    let max_cold_med = cold_daily_slice
+        .iter()
+        .map(|d| d.first_turn_stats.median)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let ft = &prof.first_turn_stats;
+
     div()
         .id("tab-scroll-profiler")
         .flex_1()
@@ -643,6 +661,192 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                             t.success,
                         )),
                 ),
+        )
+        // First-Turn Cold-Start KPI Cards
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(12.0))
+                .child(kpi_card(
+                    t,
+                    if is_ja {
+                        "初回ターン実測 (中央値)"
+                    } else {
+                        "First-Turn Measured (Median)"
+                    },
+                    if ft.count > 0 {
+                        format!("{} tok", fmt_num(ft.median))
+                    } else if is_ja {
+                        "データなし (0件)".to_string()
+                    } else {
+                        "No data (0)".to_string()
+                    },
+                    if ft.count > 0 {
+                        if is_ja {
+                            format!("コールドスタート {} セッション", ft.count)
+                        } else {
+                            format!("{} sessions (cold start)", ft.count)
+                        }
+                    } else {
+                        "-".to_string()
+                    },
+                    t.accent,
+                ))
+                .child(kpi_card(
+                    t,
+                    if is_ja {
+                        "初回ターン実測 (平均)"
+                    } else {
+                        "First-Turn Measured (Avg)"
+                    },
+                    if ft.count > 0 {
+                        format!("{} tok", fmt_num(ft.avg))
+                    } else if is_ja {
+                        "データなし (0件)".to_string()
+                    } else {
+                        "No data (0)".to_string()
+                    },
+                    if ft.count > 0 {
+                        if is_ja {
+                            format!("最大 {} tok", fmt_num(ft.max))
+                        } else {
+                            format!("Max {} tok", fmt_num(ft.max))
+                        }
+                    } else {
+                        "-".to_string()
+                    },
+                    t.warning,
+                ))
+                .child(kpi_card(
+                    t,
+                    if is_ja {
+                        "初回ターン実測 (最小)"
+                    } else {
+                        "First-Turn Measured (Min)"
+                    },
+                    if ft.count > 0 {
+                        format!("{} tok", fmt_num(ft.min))
+                    } else if is_ja {
+                        "データなし (0件)".to_string()
+                    } else {
+                        "No data (0)".to_string()
+                    },
+                    if is_ja {
+                        "ベースライン下限 (固定費に近い値)".to_string()
+                    } else {
+                        "Baseline floor (closest to fixed cost)".to_string()
+                    },
+                    t.success,
+                )),
+        )
+        // Daily Cold-Start First-Turn Trend Bar Chart
+        .child(
+            card(t)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(section_title(
+                            t,
+                            if is_ja {
+                                "初回ターン (コールドスタート) 日別推移"
+                            } else {
+                                "Daily First-Turn (Cold-Start) Trend"
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .text_size(px(11.0))
+                                .text_color(t.text_muted)
+                                .child(legend_dot(
+                                    t.accent,
+                                    if is_ja {
+                                        "日別中央値 (input_tokens)"
+                                    } else {
+                                        "Daily Median (input_tokens)"
+                                    },
+                                )),
+                        ),
+                )
+                .child(if cold_daily_slice.is_empty() {
+                    div()
+                        .py(px(18.0))
+                        .text_size(px(13.0))
+                        .text_color(t.text_muted)
+                        .child(if is_ja {
+                            "初回ターン実測データがありません (0件)。"
+                        } else {
+                            "No first-turn measured data in selected window (0)."
+                        })
+                        .into_any_element()
+                } else {
+                    let chart_h = 112.0_f32;
+                    div()
+                        .h(px(168.0))
+                        .pt(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(8.0))
+                        .children(cold_daily_slice.into_iter().map(|d| {
+                            let dft = &d.first_turn_stats;
+                            let bar_h =
+                                ((dft.median as f32 / max_cold_med) * chart_h).max(4.0);
+                            let short_day = d.date.get(5..).unwrap_or(&d.date).to_string();
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.accent)
+                                        .child(fmt_compact_k(dft.median)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(26.0))
+                                        .h(px(chart_h))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(bar_h))
+                                                .rounded_t(px(3.0))
+                                                .bg(t.accent),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_muted)
+                                        .child(short_day),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.0))
+                                        .text_color(t.text_muted)
+                                        .child(format!("n={}", dft.count)),
+                                )
+                        }))
+                        .into_any_element()
+                }),
         )
         // Daily Cache Efficiency Stacked Bar Chart
         .child(
@@ -827,13 +1031,31 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_color(t.warning)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!(
-                                            "{}t • {:.0}%",
-                                            fmt_num(s.totals.uncached_input),
-                                            s.cache_hit_rate
-                                        )),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when_some(s.first_turn_input_tokens, |el, ft_tok| {
+                                            el.child(pill_badge(
+                                                if is_ja {
+                                                    format!("初回 {}", fmt_compact_k(ft_tok))
+                                                } else {
+                                                    format!("Cold {}", fmt_compact_k(ft_tok))
+                                                },
+                                                t.accent,
+                                                t.accent_soft,
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_color(t.warning)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(format!(
+                                                    "{}t • {:.0}%",
+                                                    fmt_num(s.totals.uncached_input),
+                                                    s.cache_hit_rate
+                                                )),
+                                        ),
                                 )
                         })),
                 )
@@ -1546,6 +1768,8 @@ fn render_compare_panel(view: &MieruTokView) -> impl IntoElement {
                     },
                 )),
         )
+        // Measured First-Turn Before/After Block
+        .child(render_first_turn_compare_block(t, &cmp.first_turn, is_ja))
         .child(
             div()
                 .flex()
@@ -1639,6 +1863,166 @@ fn render_compare_panel(view: &MieruTokView) -> impl IntoElement {
 // ============================================================================
 // Shared UI Helpers
 // ============================================================================
+fn render_first_turn_compare_block(
+    t: Theme,
+    ft: &FirstTurnCompare,
+    is_ja: bool,
+) -> impl IntoElement {
+    let header_title = if is_ja {
+        "初回ターン実測 (Before 以前 vs After 以降)"
+    } else {
+        "First-Turn Measured (<= Before vs >= After)"
+    };
+    let count_badge = if is_ja {
+        format!("Before {} 件 / After {} 件", ft.before.count, ft.after.count)
+    } else {
+        format!("Before {} / After {} sessions", ft.before.count, ft.after.count)
+    };
+
+    let mut box_el = div()
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(t.card_elevated)
+        .border_1()
+        .border_color(t.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text_primary)
+                        .child(header_title),
+                )
+                .child(pill_badge(count_badge, t.accent, t.accent_soft)),
+        );
+
+    if ft.before.count == 0 && ft.after.count == 0 {
+        box_el = box_el.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(t.text_muted)
+                .child(if is_ja {
+                    "該当期間のセッション実測データがありません (0件)。"
+                } else {
+                    "No measured first-turn session data in these windows (0)."
+                }),
+        );
+    } else {
+        box_el = box_el.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(first_turn_metric_tile(
+                    t,
+                    if is_ja { "中央値 (Median)" } else { "Median" },
+                    ft.before.count,
+                    ft.before.median,
+                    ft.after.count,
+                    ft.after.median,
+                    ft.median_delta.as_ref(),
+                    is_ja,
+                ))
+                .child(first_turn_metric_tile(
+                    t,
+                    if is_ja { "平均値 (Avg)" } else { "Average" },
+                    ft.before.count,
+                    ft.before.avg,
+                    ft.after.count,
+                    ft.after.avg,
+                    ft.avg_delta.as_ref(),
+                    is_ja,
+                ))
+                .child(first_turn_metric_tile(
+                    t,
+                    if is_ja { "最小値 (Min)" } else { "Minimum" },
+                    ft.before.count,
+                    ft.before.min,
+                    ft.after.count,
+                    ft.after.min,
+                    ft.min_delta.as_ref(),
+                    is_ja,
+                )),
+        );
+    }
+    box_el
+}
+
+#[allow(clippy::too_many_arguments)]
+fn first_turn_metric_tile(
+    t: Theme,
+    label: &'static str,
+    before_count: usize,
+    before_val: u64,
+    after_count: usize,
+    after_val: u64,
+    delta: Option<&MetricDelta>,
+    is_ja: bool,
+) -> impl IntoElement {
+    let fmt_side = |cnt: usize, v: u64| -> String {
+        if cnt > 0 {
+            format!("{} tok", fmt_num(v))
+        } else if is_ja {
+            "データなし (0件)".to_string()
+        } else {
+            "No data (0)".to_string()
+        }
+    };
+    let (delta_text, delta_color) = match delta {
+        Some(m) => (
+            format!("{} tok ({:+.1}%)", fmt_signed(m.delta), m.delta_pct),
+            if m.delta <= 0 { t.success } else { t.danger },
+        ),
+        None => (
+            if is_ja {
+                "比較データ不足".to_string()
+            } else {
+                "Insufficient data".to_string()
+            },
+            t.text_muted,
+        ),
+    };
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .bg(t.card_bg)
+        .border_1()
+        .border_color(t.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(div().text_size(px(11.0)).text_color(t.text_muted).child(label))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(delta_color)
+                .child(delta_text),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(t.text_secondary)
+                .child(format!(
+                    "{} → {}",
+                    fmt_side(before_count, before_val),
+                    fmt_side(after_count, after_val)
+                )),
+        )
+}
+
 fn card(t: Theme) -> gpui::Div {
     div()
         .p(px(14.0))

@@ -1,10 +1,12 @@
 use crate::gui::search_input::{SearchInput, SearchInputEvent};
 use crate::gui::tabs;
 use crate::gui::theme::{Theme, ThemeMode};
+use chrono::{DateTime, Utc};
 use gpui::{App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
-use mierutok::core::compare::compare_snapshots;
+use mierutok::core::compare::compare_snapshots_with_sessions;
 use mierutok::core::models::{AgentKind, CombinedReport, CompareReport, CostCategory, Lang, PresetPlan};
 use mierutok::core::preset::{PresetsFile, apply_preset, list_backups, load_presets, plan_preset, restore_backup};
+use mierutok::core::profile::collect_session_first_turns;
 use mierutok::core::redact::redact_path;
 use mierutok::core::settings::{GuiSettings, load_gui_settings, save_gui_settings};
 use mierutok::core::snapshot::{SnapshotMeta, list_snapshots, load_snapshot, save_snapshot};
@@ -50,6 +52,7 @@ struct ScanBundle {
     snapshots: Vec<SnapshotMeta>,
     backups: Vec<String>,
     preset_plan: Option<PresetPlan>,
+    session_first_turns: Vec<(DateTime<Utc>, u64)>,
     compare: Option<CompareReport>,
     before_label: Option<String>,
     after_label: Option<String>,
@@ -85,6 +88,7 @@ pub struct MieruTokView {
     pub snapshots: Vec<SnapshotMeta>,
     pub before_snapshot: Option<String>,
     pub after_snapshot: Option<String>,
+    pub session_first_turns: Vec<(DateTime<Utc>, u64)>,
     pub compare_report: Option<CompareReport>,
     pub last_exported_html: Option<PathBuf>,
 
@@ -168,6 +172,7 @@ impl MieruTokView {
             snapshots: Vec::new(),
             before_snapshot: None,
             after_snapshot: None,
+            session_first_turns: Vec::new(),
             compare_report: None,
             last_exported_html: None,
             search_input,
@@ -360,13 +365,18 @@ impl MieruTokView {
                 let snapshots = list_snapshots(&state_dir);
                 let backups = list_backups(&state_dir);
                 let preset_plan = plan_preset(&cfg, &state_dir, &selected_preset).ok();
+                let session_first_turns = collect_session_first_turns(&cfg);
 
                 let (before_label, after_label) =
                     pick_default_compare_pair(&snapshots, prev_before, prev_after);
                 let compare = match (&before_label, &after_label) {
                     (Some(b), Some(a)) => {
                         match (load_snapshot(b, &state_dir), load_snapshot(a, &state_dir)) {
-                            (Ok(sb), Ok(sa)) => Some(compare_snapshots(&sb, &sa)),
+                            (Ok(sb), Ok(sa)) => Some(compare_snapshots_with_sessions(
+                                &sb,
+                                &sa,
+                                &session_first_turns,
+                            )),
                             _ => None,
                         }
                     }
@@ -379,6 +389,7 @@ impl MieruTokView {
                     snapshots,
                     backups,
                     preset_plan,
+                    session_first_turns,
                     compare,
                     before_label,
                     after_label,
@@ -402,6 +413,7 @@ impl MieruTokView {
                         view.selected_backup = view.backups.first().cloned();
                     }
                     view.preset_plan = bundle.preset_plan;
+                    view.session_first_turns = bundle.session_first_turns;
                     view.before_snapshot = bundle.before_label;
                     view.after_snapshot = bundle.after_label;
                     view.compare_report = bundle.compare;
@@ -633,12 +645,14 @@ impl MieruTokView {
             return;
         };
         let state_dir = self.state_dir.clone();
+        let sessions = self.session_first_turns.clone();
         let (tx, rx) = async_channel::bounded::<Result<CompareReport, String>>(1);
         let _ = std::thread::Builder::new()
             .name("mierutok-compare".into())
             .spawn(move || {
                 let res = load_snapshot(&b, &state_dir).and_then(|sb| {
-                    load_snapshot(&a, &state_dir).map(|sa| compare_snapshots(&sb, &sa))
+                    load_snapshot(&a, &state_dir)
+                        .map(|sa| compare_snapshots_with_sessions(&sb, &sa, &sessions))
                 });
                 let _ = tx.send_blocking(res);
             });

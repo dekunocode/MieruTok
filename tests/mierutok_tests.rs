@@ -3,11 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use mierutok::core::audit::run_audit;
-use mierutok::core::compare::compare_snapshots;
-use mierutok::core::models::{AgentKind, CombinedReport, CostCategory, Lang, McpLoadMode};
+use mierutok::core::compare::{compare_snapshots, compare_snapshots_with_sessions};
+use mierutok::core::models::{
+    AgentKind, CombinedReport, CostCategory, FirstTurnStats, Lang, McpLoadMode, Snapshot,
+};
 use mierutok::core::prescribe::generate_prescriptions;
 use mierutok::core::preset::{apply_preset, init_presets, mcp_stash_path, restore_backup};
-use mierutok::core::profile::run_profile_at;
+use mierutok::core::profile::{collect_session_first_turns, run_profile_at};
 use mierutok::core::redact::{redact_path, redact_text};
 use mierutok::core::snapshot::{load_snapshot, save_snapshot};
 use mierutok::core::tokenizer::estimate_chars_and_tokens;
@@ -743,4 +745,202 @@ fn gui_settings_roundtrip_and_utf8_bom_tolerance() {
     let loaded = load_gui_settings(state_dir);
     assert!(loaded.auto_check_updates);
     assert_eq!(loaded.last_update_check_epoch, 42);
+}
+
+#[test]
+fn first_turn_stats_math_handles_empty_odd_and_even() {
+    assert_eq!(FirstTurnStats::from_samples(&[]), FirstTurnStats::default());
+
+    let odd = FirstTurnStats::from_samples(&[30_000, 10_000, 20_000]);
+    assert_eq!(odd.count, 3);
+    assert_eq!(odd.median, 20_000);
+    assert_eq!(odd.avg, 20_000);
+    assert_eq!(odd.min, 10_000);
+    assert_eq!(odd.max, 30_000);
+
+    let even = FirstTurnStats::from_samples(&[40_000, 10_000, 20_000, 30_000]);
+    assert_eq!(even.count, 4);
+    assert_eq!(even.median, 25_000);
+    assert_eq!(even.avg, 25_000);
+    assert_eq!(even.min, 10_000);
+    assert_eq!(even.max, 40_000);
+}
+
+#[test]
+fn first_turn_extraction_across_agents_and_timestamp_boundary_compare() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let codex_dir = root.join(".codex");
+    let claude_dir = root.join(".claude");
+    let state_dir = root.join("state");
+
+    // Antigravity BEFORE session: cold start 30,000 -> warm turn 2,000+30,000
+    let agy_before = [
+        r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-20T09:00:00Z","model":"gemini-neon","input_tokens":30000,"cache_read_tokens":0,"output_tokens":200,"tool_calls":[]}"#,
+        r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-20T09:01:00Z","model":"gemini-neon","input_tokens":2000,"cache_read_tokens":30000,"output_tokens":100,"tool_calls":[]}"#,
+    ]
+    .join("\n");
+    write_text(
+        &gemini_dir.join("antigravity/brain/agy-before/.system_generated/logs/transcript.jsonl"),
+        &agy_before,
+    );
+
+    // Codex BEFORE session: turn 1 already has cached_input_tokens > 0 (fallback to total_input = 26,000)
+    let codex_before = [
+        r#"{"timestamp":"2026-12-20T11:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":26100},"last_token_usage":{"input_tokens":26000,"cached_input_tokens":10000,"output_tokens":100,"total_tokens":26100}}}}"#,
+    ]
+    .join("\n");
+    write_text(
+        &codex_dir.join("sessions/2026/12/20/codex-before.jsonl"),
+        &codex_before,
+    );
+
+    // Claude AFTER session: cold start (cache_read = 0, uncached = 500 + 14500 = 15000)
+    let claude_after = [
+        r#"{"timestamp":"2026-12-22T10:00:00Z","type":"assistant","message":{"model":"claude-sonnet-4","usage":{"input_tokens":500,"cache_creation_input_tokens":14500,"cache_read_input_tokens":0,"output_tokens":200},"content":[]}}"#,
+        r#"{"timestamp":"2026-12-22T10:01:00Z","type":"assistant","message":{"model":"claude-sonnet-4","usage":{"input_tokens":400,"cache_creation_input_tokens":0,"cache_read_input_tokens":15000,"output_tokens":150},"content":[]}}"#,
+    ]
+    .join("\n");
+    write_text(
+        &claude_dir.join("projects/p/claude-after.jsonl"),
+        &claude_after,
+    );
+
+    // Antigravity AFTER session: turn 1 warm (18,000 total) + turn 2 mid-session cache expiry (50,000, must NOT override first turn!)
+    let agy_after = [
+        r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-22T12:00:00Z","model":"gemini-neon","input_tokens":3000,"cache_read_tokens":15000,"output_tokens":100,"tool_calls":[]}"#,
+        r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-22T12:20:00Z","model":"gemini-neon","input_tokens":50000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[]}"#,
+    ]
+    .join("\n");
+    write_text(
+        &gemini_dir.join("antigravity/brain/agy-after/.system_generated/logs/transcript.jsonl"),
+        &agy_after,
+    );
+
+    // Antigravity BETWEEN session (between before.created_at and after.created_at -> excluded from both)
+    let agy_mid = r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-21T12:00:00Z","model":"gemini-neon","input_tokens":99000,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[]}"#;
+    write_text(
+        &gemini_dir.join("antigravity/brain/agy-mid/.system_generated/logs/transcript.jsonl"),
+        agy_mid,
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: Some(codex_dir),
+        claude_dir: Some(claude_dir),
+        state_dir: Some(state_dir.clone()),
+        redact: true,
+        days: 14,
+    };
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+    let prof = run_profile_at(&cfg, now);
+    assert_eq!(prof.first_turn_stats.count, 5);
+    assert_eq!(prof.first_turn_stats.min, 15_000);
+    assert_eq!(prof.first_turn_stats.max, 99_000);
+    assert_eq!(prof.first_turn_stats.median, 26_000);
+    assert_eq!(prof.recent_sessions.len(), 5);
+
+    // Check per-day cold-start stats on 2026-12-22 (15,000 and 18,000 -> median 16,500)
+    let day22 = prof.by_day.iter().find(|d| d.date == "2026-12-22").unwrap();
+    assert_eq!(day22.first_turn_stats.count, 2);
+    assert_eq!(day22.first_turn_stats.median, 16_500);
+
+    // Build two snapshots with timestamps before=2026-12-21T00:00Z, after=2026-12-22T00:00Z
+    let t_before = Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap();
+    let t_after = Utc.with_ymd_and_hms(2026, 12, 22, 0, 0, 0).unwrap();
+    let snap_before = Snapshot {
+        label: "before-slim".to_string(),
+        created_at: t_before,
+        days: 14,
+        redacted: true,
+        audit: run_audit(&cfg),
+        profile: prof.clone(),
+    };
+    let snap_after = Snapshot {
+        label: "after-slim".to_string(),
+        created_at: t_after,
+        days: 14,
+        redacted: true,
+        audit: run_audit(&cfg),
+        profile: prof.clone(),
+    };
+
+    let sessions = collect_session_first_turns(&cfg);
+    let cmp = compare_snapshots_with_sessions(&snap_before, &snap_after, &sessions);
+    // Before <= Dec 21 00:00Z: [26_000, 30_000] -> median 28_000, avg 28_000, min 26_000
+    assert_eq!(cmp.first_turn.before.count, 2);
+    assert_eq!(cmp.first_turn.before.median, 28_000);
+    assert_eq!(cmp.first_turn.before.min, 26_000);
+    // After >= Dec 22 00:00Z: [15_000, 18_000] -> median 16_500, avg 16_500, min 15_000
+    assert_eq!(cmp.first_turn.after.count, 2);
+    assert_eq!(cmp.first_turn.after.median, 16_500);
+    assert_eq!(cmp.first_turn.after.min, 15_000);
+    let med_d = cmp.first_turn.median_delta.as_ref().unwrap();
+    assert_eq!(med_d.delta, -11_500);
+    assert!(med_d.delta_pct < -40.0);
+
+    // Zero-sample case must not panic or divide by zero
+    let empty_cmp = compare_snapshots_with_sessions(&snap_before, &snap_after, &[]);
+    assert_eq!(empty_cmp.first_turn.before.count, 0);
+    assert_eq!(empty_cmp.first_turn.after.count, 0);
+    assert!(empty_cmp.first_turn.median_delta.is_none());
+    let term_empty_ja = terminal::render_compare(&empty_cmp, Lang::Ja);
+    assert!(term_empty_ja.contains("データなし (0件)"));
+    let html_empty_en = html::render_compare_html(&empty_cmp, Lang::En);
+    assert!(html_empty_en.contains("No data (0)"));
+}
+
+#[test]
+fn legacy_v010_snapshot_json_deserializes_with_defaults() {
+    // Minimal v0.1.0 snapshot JSON missing v0.2.0 fields (first_turn_stats, recent_sessions, first_turn_input_tokens)
+    let legacy_json = r#"{
+      "label": "legacy-before",
+      "created_at": "2026-12-20T00:00:00Z",
+      "days": 14,
+      "redacted": true,
+      "audit": {
+        "total_chars": 4000,
+        "total_estimated_tokens": 1000,
+        "active_items": 1,
+        "disabled_items": 0,
+        "by_agent": [],
+        "by_category": [],
+        "by_plugin": [],
+        "items": [],
+        "warnings": []
+      },
+      "profile": {
+        "days": 14,
+        "sessions_scanned": 1,
+        "sessions_in_window": 1,
+        "totals": { "turns": 1, "uncached_input": 10000, "cache_read": 0, "output": 100 },
+        "cache_hit_rate": 0.0,
+        "by_agent": [],
+        "by_model": [],
+        "by_day": [
+          { "date": "2026-12-20", "totals": { "turns": 1, "uncached_input": 10000, "cache_read": 0, "output": 100 }, "cache_hit_rate": 0.0, "cache_expiry_count": 0 }
+        ],
+        "by_tool": [],
+        "cache_expiries": [],
+        "total_recharged_tokens": 0,
+        "worst_sessions": [
+          { "agent": "antigravity", "session_id": "s1", "path": "~/s1", "started_at": "2026-12-20T00:00:00Z", "ended_at": "2026-12-20T00:01:00Z", "primary_model": "m", "totals": { "turns": 1, "uncached_input": 10000, "cache_read": 0, "output": 100 }, "cache_hit_rate": 0.0, "cache_expiry_count": 0, "recharged_tokens": 0 }
+        ],
+        "used_skills": [],
+        "parse_warnings": 0,
+        "elapsed_ms": 1
+      }
+    }"#;
+
+    let snap: Snapshot = serde_json::from_str(legacy_json).expect("v0.1.0 snapshot must deserialize");
+    assert_eq!(snap.label, "legacy-before");
+    assert_eq!(snap.profile.first_turn_stats.count, 0);
+    assert!(snap.profile.recent_sessions.is_empty());
+    assert_eq!(snap.profile.by_day[0].first_turn_stats.count, 0);
+    assert!(snap.profile.worst_sessions[0].first_turn_input_tokens.is_none());
 }

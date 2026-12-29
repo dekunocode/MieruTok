@@ -2,6 +2,14 @@
 
 All notable changes to **MieruTok** will be documented in this file.
 
+## [0.2.0] - 2026-12-29
+
+### Added
+- **First-Turn (Cold-Start) Measured `input_tokens` Tracking**: Extracts each session's initial `input_tokens` (preferring `cache_read_tokens == 0` cold turns, falling back to the first `input_tokens > 0` turn) across Antigravity / Orca, Codex, and Claude Code logs.
+- **Cold-Start Statistics & Daily Trend**: Computes median, average, minimum, maximum, and sample count overall, per agent, per model, and per day (`by_day`), plus `recent_sessions` and per-session cold-start tokens.
+- **Snapshot-Boundary Real Measured Before/After Comparison**: `mierutok compare` (CLI, JSON, HTML) and the GUI **Presets & Compare** tab automatically match local session `started_at` against `before.created_at` (`<=`) and `after.created_at` (`>=`) to report real cold-start token deltas (median / avg / min / count / %) — working seamlessly even with legacy v0.1.0 snapshots via `#[serde(default)]`.
+- **GPUI Desktop Enhancements**: Added First-Turn Measured KPI cards (Median / Avg / Min), Daily First-Turn (Cold-Start) Trend bar chart, and per-session cold-start badges in **Session Profiler**, plus the First-Turn Measured Before/After block in **Presets & Compare** (JA/EN & Dark/Light).
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

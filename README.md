@@ -7,7 +7,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20GPUI%200.3.0-orange?style=flat-square)
-![Version](https://img.shields.io/badge/Version-v0.1.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v0.2.0-2ea44f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -24,10 +24,11 @@
   - **重複スキル検出**（`~/.gemini/config/skills/` とプラグイン配下の二重登録）や **長文 `description`（>120 tok）** を自動警告。
 - **実測セッションログ解析（Session Profiler）**
   - ローカルの JSONL セッションログをストリーミング解析し、新規入力（非キャッシュ）・キャッシュ読込・出力トークン・キャッシュヒット率・**キャッシュ失効による再課金イベント**・出力が肥大化しているツールを集計。
+  - 各セッションの **初回ターン（コールドスタート）実測 `input_tokens`** を抽出し、中央値・平均・最小・最大・日別推移を可視化。
 - **安全なプロファイル切替 ＆ Before/After 比較**
   - `~/.config/mierutok/presets.toml` による編集可能プリセット（`minimal` / `dev` / `web` / `full`）。
   - `--dry-run` での事前差分プレビュー、適用前の自動バックアップ（`backup-initial`＋タイムスタンプ付き）、`mcp-stash.json` への可逆退避、1 クリック／1 コマンド復元に対応。
-  - スナップショット保存と Before/After 比較（ターミナル・GUI・自己完結 HTML）で削減効果を定量確認。
+  - スナップショット保存と Before/After 比較（ターミナル・GUI・自己完結 HTML）で、固定費見積り差分に加えて **スナップショット作成時刻を境界にした初回ターン実測の Before/After 増減（中央値・平均・最小・%）** を自動検証。
 - **プライバシー最優先 ＆ 匿名化 ON が既定**
   - すべての設定・ログ解析はローカル完結で、設定ファイルやログ内容を外部へ送信しません（更新確認時のみ GitHub Releases API へ接続。自動確認は画面下部からいつでも ON/OFF 可能）。
   - パス中のユーザー名は既定で `~` や `<user>` に自動短縮（匿名化）され、スクショや HTML レポートを安全に共有できます。
@@ -48,7 +49,7 @@
 
 ## ダウンロードと使い方
 
-[GitHub Releases（最新版）](https://github.com/dekunocode/MieruTok/releases/latest) から `MieruTok-v0.1.0-windows-x64.zip` をダウンロードし、任意のフォルダへ展開してください。
+[GitHub Releases（最新版）](https://github.com/dekunocode/MieruTok/releases/latest) から `MieruTok-v0.2.0-windows-x64.zip` をダウンロードし、任意のフォルダへ展開してください。
 
 - **デスクトップアプリ**: `mierutok-gui.exe` をダブルクリックして起動します（起動時に自動でローカル設定とログを非同期スキャンします）。
 - **CLI**: `mierutok.exe` を PATH の通ったフォルダに置くか、展開先から実行します。

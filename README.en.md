@@ -7,7 +7,7 @@ A local-only token & fixed-cost diagnostic CLI (`mierutok`) and native **Rust + 
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20GPUI%200.3.0-orange?style=flat-square)
-![Version](https://img.shields.io/badge/Version-v0.1.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v0.2.0-2ea44f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -24,10 +24,11 @@ A local-only token & fixed-cost diagnostic CLI (`mierutok`) and native **Rust + 
   - Automatically flags **duplicate skills** registered in multiple roots and **verbose skill descriptions (>120 tokens)**.
 - **Real Session Log Profiler (Session Profiler)**
   - Streams local JSONL session logs to measure uncached input, cache reads, output tokens, cache hit rate, **cache expiry re-billing events**, and bloated tool outputs.
+  - Extracts **first-turn (cold-start) measured `input_tokens`** per session to track median, average, min, max, and daily cold-start trends.
 - **Safe Preset Switching & Before/After Comparison**
   - Editable presets (`minimal`, `dev`, `web`, `full`) in `~/.config/mierutok/presets.toml`.
   - Supports `--dry-run` previews, automatic pre-apply backups (`backup-initial` + timestamped), lossless MCP stashing (`mcp-stash.json`), and one-click/one-command restore.
-  - Save named snapshots and compare Before/After changes in terminal, GUI, or self-contained HTML.
+  - Save named snapshots and compare Before/After changes in terminal, GUI, or self-contained HTML — pairing fixed-cost estimate deltas with **real measured first-turn Before/After stats** split at snapshot timestamps.
 - **Privacy-First & Redacted by Default**
   - All config and log analysis runs 100% locally — your files and logs are never uploaded (only an optional GitHub Releases version check is performed, which can be toggled ON/OFF in the status bar).
   - Usernames in local paths are redacted to `~` / `<user>` by default so screenshots and HTML reports can be shared safely.
@@ -44,7 +45,7 @@ A local-only token & fixed-cost diagnostic CLI (`mierutok`) and native **Rust + 
 
 ## Download & Usage
 
-Download `MieruTok-v0.1.0-windows-x64.zip` from [GitHub Releases (Latest)](https://github.com/dekunocode/MieruTok/releases/latest) and extract it to any folder.
+Download `MieruTok-v0.2.0-windows-x64.zip` from [GitHub Releases (Latest)](https://github.com/dekunocode/MieruTok/releases/latest) and extract it to any folder.
 
 - **Desktop App**: Launch `mierutok-gui.exe` to automatically scan your local agent configs and session logs asynchronously.
 - **CLI**: Run `mierutok.exe` directly or add its folder to your `PATH`.

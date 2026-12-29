@@ -1,7 +1,46 @@
-use crate::core::models::{CategoryDelta, CompareReport, MetricDelta, Snapshot};
+use crate::core::models::{
+    CategoryDelta, CompareReport, FirstTurnCompare, FirstTurnStats, MetricDelta, Snapshot,
+};
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn compare_snapshots(before: &Snapshot, after: &Snapshot) -> CompareReport {
+    let first_turn = FirstTurnCompare::from_stats(
+        before.profile.first_turn_stats.clone(),
+        after.profile.first_turn_stats.clone(),
+    );
+    compare_snapshots_internal(before, after, first_turn)
+}
+
+/// Compares two snapshots and additionally measures actual first-turn (cold-start) `input_tokens`
+/// across local sessions whose `started_at <= before.created_at` vs `started_at >= after.created_at`.
+pub fn compare_snapshots_with_sessions(
+    before: &Snapshot,
+    after: &Snapshot,
+    sessions: &[(DateTime<Utc>, u64)],
+) -> CompareReport {
+    let before_samples: Vec<u64> = sessions
+        .iter()
+        .filter(|(ts, _)| *ts <= before.created_at)
+        .map(|(_, tok)| *tok)
+        .collect();
+    let after_samples: Vec<u64> = sessions
+        .iter()
+        .filter(|(ts, _)| *ts >= after.created_at)
+        .map(|(_, tok)| *tok)
+        .collect();
+    let first_turn = FirstTurnCompare::from_stats(
+        FirstTurnStats::from_samples(&before_samples),
+        FirstTurnStats::from_samples(&after_samples),
+    );
+    compare_snapshots_internal(before, after, first_turn)
+}
+
+fn compare_snapshots_internal(
+    before: &Snapshot,
+    after: &Snapshot,
+    first_turn: FirstTurnCompare,
+) -> CompareReport {
     let fixed_tokens = MetricDelta::from_u64(
         before.audit.total_estimated_tokens,
         after.audit.total_estimated_tokens,
@@ -107,6 +146,7 @@ pub fn compare_snapshots(before: &Snapshot, after: &Snapshot) -> CompareReport {
         cache_hit_rate_delta_pts,
         cache_expiry_count,
         recharged_tokens,
+        first_turn,
         by_category,
         changed_items,
     }
