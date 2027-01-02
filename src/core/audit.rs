@@ -1183,3 +1183,78 @@ fn push_full_file_item(
         )),
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditSortColumn {
+    #[default]
+    FixedTokens,
+    LazyPotential,
+    Name,
+    Category,
+    Agent,
+}
+
+impl AuditSortColumn {
+    pub fn default_dir(self) -> AuditSortDir {
+        match self {
+            Self::FixedTokens | Self::LazyPotential => AuditSortDir::Desc,
+            Self::Name | Self::Category | Self::Agent => AuditSortDir::Asc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditSortDir {
+    Asc,
+    #[default]
+    Desc,
+}
+
+impl AuditSortDir {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Self::Asc => "▲",
+            Self::Desc => "▼",
+        }
+    }
+}
+
+/// Sorts an index slice referring to `items` by the selected column and direction,
+/// using deterministic tie-breakers so row order never jitters across renders.
+pub fn sort_audit_indices(
+    items: &[FixedCostItem],
+    indices: &mut [usize],
+    col: AuditSortColumn,
+    dir: AuditSortDir,
+) {
+    indices.sort_by(|&ai, &bi| {
+        let a = &items[ai];
+        let b = &items[bi];
+        let primary = match col {
+            AuditSortColumn::FixedTokens => a.estimated_tokens.cmp(&b.estimated_tokens),
+            AuditSortColumn::LazyPotential => a.lazy_potential_tokens.cmp(&b.lazy_potential_tokens),
+            AuditSortColumn::Name => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name)),
+            AuditSortColumn::Category => a.category.cmp(&b.category),
+            AuditSortColumn::Agent => a.agent.cmp(&b.agent),
+        };
+        let ordered = match dir {
+            AuditSortDir::Asc => primary,
+            AuditSortDir::Desc => primary.reverse(),
+        };
+        ordered
+            .then_with(|| b.estimated_tokens.cmp(&a.estimated_tokens))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| ai.cmp(&bi))
+    });
+}

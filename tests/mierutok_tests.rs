@@ -746,6 +746,7 @@ fn gui_settings_roundtrip_and_utf8_bom_tolerance() {
         redact: false,
         active_tab: SavedTab::Profiler,
         days: 30,
+        onboarding_dismissed: true,
     };
     save_gui_settings(state_dir, &custom).unwrap();
     assert_eq!(load_gui_settings(state_dir), custom);
@@ -761,6 +762,7 @@ fn gui_settings_roundtrip_and_utf8_bom_tolerance() {
     assert!(loaded.redact);
     assert_eq!(loaded.active_tab, SavedTab::Overview);
     assert_eq!(loaded.days, 14);
+    assert!(!loaded.onboarding_dismissed);
 }
 
 #[test]
@@ -1406,4 +1408,343 @@ fn streaming_two_stage_scan_transitions_and_merges_profile() {
     save_gui_settings(&state_dir, &s).unwrap();
     let loaded = load_gui_settings(&state_dir);
     assert_eq!(loaded.active_tab, SavedTab::DietSimulator);
+}
+
+#[test]
+fn phase3_diagnosis_card_markdown_and_png_respect_redaction() {
+    use mierutok::core::build_combined_report;
+    use mierutok::render::card::{
+        CARD_HEIGHT, CARD_WIDTH, render_diagnosis_card_markdown, render_diagnosis_card_png,
+        render_diagnosis_card_svg,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("secret_alice");
+    let gemini_dir = fake_home.join(".gemini");
+    write_text(
+        &gemini_dir.join("GEMINI.md"),
+        &"Rule instruction for secret_alice workspace.\n".repeat(160),
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/secret_alice_mcp/tool_big.json"),
+        &format!(r#"{{"name":"tool_big","description":"{}"}}"#, "x".repeat(8000)),
+    );
+    write_text(
+        &gemini_dir.join("config/skills/secret_alice_skill/SKILL.md"),
+        "---\nname: secret_alice_skill\ndescription: Custom workflow for C:\\Users\\secret_alice\\work\n---\nBody\n",
+    );
+
+    // Intentionally build an UNREDACTED report first to verify card.rs defensively redacts
+    let cfg = ScanConfig {
+        home_dir: Some(fake_home.clone()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: Some(tmp.path().join("state")),
+        redact: false,
+        days: 14,
+    };
+    let report = build_combined_report(&cfg, Lang::Ja);
+    assert!(report.audit.total_estimated_tokens > 0);
+
+    // 1. Redacted Markdown (JA & EN) must NEVER leak username or home path
+    let md_ja = render_diagnosis_card_markdown(&report, Lang::Ja, Some(&fake_home), true);
+    assert!(md_ja.contains("固定費レントゲン診断カード"));
+    assert!(md_ja.contains("匿名化済"));
+    assert!(md_ja.contains("健全度ランク"));
+    assert!(md_ja.contains("上位ボトルネック"));
+    assert!(
+        !md_ja.to_ascii_lowercase().contains("secret_alice"),
+        "Redacted JA Markdown leaked username:\n{md_ja}"
+    );
+
+    let md_en = render_diagnosis_card_markdown(&report, Lang::En, Some(&fake_home), true);
+    assert!(md_en.contains("Fixed-Cost X-Ray Card"));
+    assert!(md_en.contains("Redacted"));
+    assert!(
+        !md_en.to_ascii_lowercase().contains("secret_alice"),
+        "Redacted EN Markdown leaked username:\n{md_en}"
+    );
+
+    // 2. Redacted SVG & PNG must NEVER leak username and must be valid 1200x630 PNG
+    let svg_redacted = render_diagnosis_card_svg(&report, Lang::Ja, Some(&fake_home), true);
+    assert!(
+        !svg_redacted.to_ascii_lowercase().contains("secret_alice"),
+        "Redacted SVG leaked username"
+    );
+
+    let png_bytes =
+        render_diagnosis_card_png(&report, Lang::Ja, Some(&fake_home), true).unwrap();
+    assert!(png_bytes.len() > 5_000, "PNG unexpectedly tiny: {} bytes", png_bytes.len());
+    assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n", "Invalid PNG magic header");
+    // Read IHDR width & height (big-endian u32 at offsets 16..20 and 20..24)
+    let w = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+    assert_eq!((w, h), (CARD_WIDTH, CARD_HEIGHT));
+    assert!(
+        !String::from_utf8_lossy(&png_bytes)
+            .to_ascii_lowercase()
+            .contains("secret_alice"),
+        "Redacted PNG bytes contained username"
+    );
+
+    // 3. Unredacted mode retains original identifiers in Markdown
+    let md_plain = render_diagnosis_card_markdown(&report, Lang::En, Some(&fake_home), false);
+    assert!(md_plain.contains("secret_alice"));
+}
+
+#[test]
+fn phase3_profiler_all_window_snapshot_markers_and_baseline_ratio() {
+    use mierutok::core::profile::{baseline_ratio, map_snapshot_markers};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let claude_dir = root.join(".claude");
+
+    // Old session (45 days before now) + recent session (2 days before now)
+    write_text(
+        &claude_dir.join("projects/p1/old.jsonl"),
+        r#"{"type":"assistant","timestamp":"2026-11-10T10:00:00Z","message":{"model":"claude-sonnet-4","usage":{"input_tokens":18000,"cache_read_input_tokens":0,"output_tokens":200}}}"#,
+    );
+    write_text(
+        &claude_dir.join("projects/p1/recent.jsonl"),
+        r#"{"type":"assistant","timestamp":"2026-12-23T10:00:00Z","message":{"model":"claude-sonnet-4","usage":{"input_tokens":9000,"cache_read_input_tokens":0,"output_tokens":150}}}"#,
+    );
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+    let mut cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: None,
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: Some(claude_dir),
+        state_dir: None,
+        redact: true,
+        days: 14,
+    };
+
+    let prof_14d = run_profile_at(&cfg, now);
+    assert_eq!(prof_14d.sessions_in_window, 1);
+
+    cfg.days = 0; // All window
+    let prof_all = run_profile_at(&cfg, now);
+    assert_eq!(prof_all.days, 0);
+    assert_eq!(prof_all.sessions_in_window, 2);
+    assert_eq!(prof_all.by_day.len(), 2);
+
+    // Snapshot boundary marker mapping (exact match, between-day snap, out-of-range ignored)
+    let chart_dates = vec![
+        "2026-12-10".to_string(),
+        "2026-12-15".to_string(),
+        "2026-12-20".to_string(),
+    ];
+    let snaps = vec![
+        (
+            "too-old".to_string(),
+            Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        ),
+        (
+            "exact-day".to_string(),
+            Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap(),
+        ),
+        (
+            "between-days".to_string(),
+            Utc.with_ymd_and_hms(2026, 12, 17, 9, 0, 0).unwrap(),
+        ),
+        (
+            "too-new".to_string(),
+            Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap(),
+        ),
+    ];
+    let markers = map_snapshot_markers(&chart_dates, &snaps);
+    assert_eq!(markers.get("2026-12-15"), Some(&vec!["exact-day".to_string()]));
+    assert_eq!(
+        markers.get("2026-12-20"),
+        Some(&vec!["between-days".to_string()])
+    );
+    assert!(!markers.contains_key("2026-12-10"));
+
+    // Baseline ratio math
+    assert_eq!(baseline_ratio(15_000, 0), None);
+    let r = baseline_ratio(15_000, 10_000).unwrap();
+    assert!((r - 1.5).abs() < 1e-6);
+}
+
+#[test]
+fn phase3_compare_snapshot_with_live_report() {
+    use mierutok::core::build_combined_report;
+    use mierutok::core::compare::compare_snapshot_with_live;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let state_dir = root.join("state");
+
+    write_text(&gemini_dir.join("GEMINI.md"), &"Base rule.\n".repeat(100));
+    write_text(
+        &gemini_dir.join("antigravity/mcp/heavy_mcp/tool_a.json"),
+        &format!(r#"{{"name":"tool_a","description":"{}"}}"#, "z".repeat(8000)),
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir.clone()),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: Some(state_dir.clone()),
+        redact: true,
+        days: 14,
+    };
+
+    let mut before_report = build_combined_report(&cfg, Lang::Ja);
+    before_report.generated_at = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+    let (label, _) = save_snapshot(&before_report, Some("before-live-test"), &state_dir).unwrap();
+    let before_snap = load_snapshot(&label, &state_dir).unwrap();
+
+    // Trim heavy MCP on disk without saving a new snapshot (live state only)
+    fs::remove_dir_all(gemini_dir.join("antigravity/mcp/heavy_mcp")).unwrap();
+    let live_report = build_combined_report(&cfg, Lang::Ja);
+
+    let sessions = vec![
+        (Utc.with_ymd_and_hms(2026, 12, 19, 10, 0, 0).unwrap(), 22_000),
+        (Utc.with_ymd_and_hms(2026, 12, 20, 11, 0, 0).unwrap(), 24_000),
+        (Utc.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap(), 10_000),
+        (Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap(), 12_000),
+    ];
+
+    let cmp_ja = compare_snapshot_with_live(&before_snap, &live_report, &sessions, Lang::Ja);
+    assert_eq!(cmp_ja.before_label, "before-live-test");
+    assert_eq!(cmp_ja.after_label, "現在 (Live)");
+    assert!(cmp_ja.fixed_tokens.delta < 0, "Expected fixed token reduction");
+    assert_eq!(cmp_ja.first_turn.before.count, 2);
+    assert_eq!(cmp_ja.first_turn.after.count, 2);
+    assert_eq!(cmp_ja.first_turn.before.median, 23_000);
+    assert_eq!(cmp_ja.first_turn.after.median, 11_000);
+    assert_eq!(cmp_ja.first_turn.median_delta.as_ref().unwrap().delta, -12_000);
+
+    let cmp_en = compare_snapshot_with_live(&before_snap, &live_report, &sessions, Lang::En);
+    assert_eq!(cmp_en.after_label, "Current (Live)");
+}
+
+#[test]
+fn phase3_audit_sorting_and_config_change_watcher() {
+    use mierutok::core::audit::{AuditSortColumn, AuditSortDir, sort_audit_indices};
+    use mierutok::core::models::FixedCostItem;
+    use mierutok::core::watcher::ConfigFingerprint;
+
+    let items = vec![
+        FixedCostItem {
+            agent: AgentKind::Codex,
+            category: CostCategory::Rule,
+            name: "zeta.md".into(),
+            group: "global".into(),
+            path: "~/zeta.md".into(),
+            chars: 400,
+            estimated_tokens: 100,
+            enabled: true,
+            mcp_mode: None,
+            lazy_potential_chars: 0,
+            lazy_potential_tokens: 500,
+            is_duplicate: false,
+            is_long_description: false,
+            description_tokens: 0,
+            eager_tool_count: 0,
+            lazy_tool_count: 0,
+        },
+        FixedCostItem {
+            agent: AgentKind::Antigravity,
+            category: CostCategory::Mcp,
+            name: "alpha-mcp".into(),
+            group: "mcp".into(),
+            path: "~/alpha".into(),
+            chars: 4000,
+            estimated_tokens: 1000,
+            enabled: true,
+            mcp_mode: Some(McpLoadMode::Eager),
+            lazy_potential_chars: 0,
+            lazy_potential_tokens: 0,
+            is_duplicate: false,
+            is_long_description: false,
+            description_tokens: 0,
+            eager_tool_count: 2,
+            lazy_tool_count: 0,
+        },
+        FixedCostItem {
+            agent: AgentKind::ClaudeCode,
+            category: CostCategory::Skill,
+            name: "beta-skill".into(),
+            group: "skills".into(),
+            path: "~/beta".into(),
+            chars: 2000,
+            estimated_tokens: 500,
+            enabled: true,
+            mcp_mode: None,
+            lazy_potential_chars: 0,
+            lazy_potential_tokens: 2000,
+            is_duplicate: false,
+            is_long_description: false,
+            description_tokens: 0,
+            eager_tool_count: 0,
+            lazy_tool_count: 0,
+        },
+    ];
+
+    let mut idxs = vec![0, 1, 2];
+    sort_audit_indices(&items, &mut idxs, AuditSortColumn::FixedTokens, AuditSortDir::Desc);
+    assert_eq!(idxs, vec![1, 2, 0]);
+
+    sort_audit_indices(&items, &mut idxs, AuditSortColumn::FixedTokens, AuditSortDir::Asc);
+    assert_eq!(idxs, vec![0, 2, 1]);
+
+    sort_audit_indices(&items, &mut idxs, AuditSortColumn::Name, AuditSortDir::Asc);
+    assert_eq!(idxs, vec![1, 2, 0]);
+
+    sort_audit_indices(&items, &mut idxs, AuditSortColumn::LazyPotential, AuditSortDir::Desc);
+    assert_eq!(idxs, vec![2, 0, 1]);
+
+    sort_audit_indices(&items, &mut idxs, AuditSortColumn::Category, AuditSortDir::Asc);
+    assert_eq!(idxs, vec![0, 2, 1]); // Rule < Skill < Mcp
+
+    // ConfigFingerprint detects external modifications, additions, and deletions
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let cfg_json = gemini_dir.join("config/config.json");
+    write_text(&cfg_json, r#"{"plugins":{}}"#);
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir.clone()),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: Some(root.join("state")),
+        redact: true,
+        days: 14,
+    };
+
+    let fp1 = ConfigFingerprint::capture(&cfg);
+    assert!(fp1.changed_names(&fp1).is_empty());
+
+    // Modify existing config file (length changes)
+    write_text(&cfg_json, r#"{"plugins":{"foo":{"enabled":true}}}"#);
+    let fp2 = ConfigFingerprint::capture(&cfg);
+    assert_eq!(fp1.changed_names(&fp2), vec!["config.json".to_string()]);
+
+    // Add a new rule file
+    let gemini_md = gemini_dir.join("GEMINI.md");
+    write_text(&gemini_md, "# New rule");
+    let fp3 = ConfigFingerprint::capture(&cfg);
+    assert_eq!(fp2.changed_names(&fp3), vec!["GEMINI.md".to_string()]);
+
+    // Delete the rule file
+    fs::remove_file(&gemini_md).unwrap();
+    let fp4 = ConfigFingerprint::capture(&cfg);
+    assert_eq!(fp3.changed_names(&fp4), vec!["GEMINI.md".to_string()]);
 }

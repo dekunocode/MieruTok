@@ -1,8 +1,54 @@
 use crate::core::models::{
-    CategoryDelta, CompareReport, FirstTurnCompare, FirstTurnStats, MetricDelta, Snapshot,
+    CategoryDelta, CombinedReport, CompareReport, FirstTurnCompare, FirstTurnStats, Lang,
+    MetricDelta, Snapshot,
 };
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Sentinel key used by the GUI to identify the unsaved live scan state in Compare pickers.
+pub const LIVE_AFTER_KEY: &str = "__MIERUTOK_LIVE__";
+
+/// Converts a live (unsaved) `CombinedReport` into an in-memory `Snapshot` for Before/After comparison.
+pub fn snapshot_from_live_report(report: &CombinedReport, lang: Lang) -> Snapshot {
+    let label = match lang {
+        Lang::Ja => "現在 (Live)".to_string(),
+        Lang::En => "Current (Live)".to_string(),
+    };
+    Snapshot {
+        label,
+        created_at: report.generated_at,
+        days: report.days,
+        redacted: report.redacted,
+        audit: report.audit.clone(),
+        profile: report.profile.clone(),
+    }
+}
+
+/// Compares a saved `before` snapshot directly against the current unsaved live scan report.
+/// First-turn measured sessions are partitioned at `before.created_at` (`<= before` vs `> before`).
+pub fn compare_snapshot_with_live(
+    before: &Snapshot,
+    live: &CombinedReport,
+    sessions: &[(DateTime<Utc>, u64)],
+    lang: Lang,
+) -> CompareReport {
+    let after_snap = snapshot_from_live_report(live, lang);
+    let before_samples: Vec<u64> = sessions
+        .iter()
+        .filter(|(ts, _)| *ts <= before.created_at)
+        .map(|(_, tok)| *tok)
+        .collect();
+    let after_samples: Vec<u64> = sessions
+        .iter()
+        .filter(|(ts, _)| *ts > before.created_at)
+        .map(|(_, tok)| *tok)
+        .collect();
+    let first_turn = FirstTurnCompare::from_stats(
+        FirstTurnStats::from_samples(&before_samples),
+        FirstTurnStats::from_samples(&after_samples),
+    );
+    compare_snapshots_internal(before, &after_snap, first_turn)
+}
 
 pub fn compare_snapshots(before: &Snapshot, after: &Snapshot) -> CompareReport {
     let first_turn = FirstTurnCompare::from_stats(

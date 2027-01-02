@@ -10,6 +10,7 @@ pub mod settings;
 pub mod simulator;
 pub mod snapshot;
 pub mod tokenizer;
+pub mod watcher;
 
 use crate::core::audit::run_audit;
 use crate::core::models::{CombinedReport, Lang, ProfileReport};

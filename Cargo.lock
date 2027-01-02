@@ -2782,10 +2782,12 @@ dependencies = [
  "embed-resource",
  "gpui",
  "gpui_platform",
+ "resvg",
  "rfd",
  "serde",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "toml 0.8.23",
  "walkdir",
 ]

@@ -1173,3 +1173,40 @@ fn extract_skill_usage_from_value(v: &Value, used: &mut BTreeSet<String>) {
         _ => {}
     }
 }
+
+/// Maps saved snapshots onto displayed daily chart date buckets (`YYYY-MM-DD`).
+/// Exact date matches attach directly; snapshots taken between displayed dates attach to
+/// the first displayed date on or after the snapshot date (when within the chart range).
+pub fn map_snapshot_markers(
+    chart_dates: &[String],
+    snapshots: &[(String, DateTime<Utc>)],
+) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (Some(first_day), Some(last_day)) = (chart_dates.first(), chart_dates.last()) else {
+        return map;
+    };
+
+    for (label, created_at) in snapshots {
+        let snap_day = created_at.format("%Y-%m-%d").to_string();
+        if snap_day.as_str() < first_day.as_str() || snap_day.as_str() > last_day.as_str() {
+            continue;
+        }
+        if let Some(target_day) = chart_dates
+            .iter()
+            .find(|d| d.as_str() >= snap_day.as_str())
+        {
+            map.entry(target_day.clone()).or_default().push(label.clone());
+        }
+    }
+    map
+}
+
+/// Computes ratio of measured first-turn tokens to estimated fixed-cost baseline (`measured / baseline`).
+/// Returns `None` when baseline is zero.
+pub fn baseline_ratio(measured_tokens: u64, baseline_tokens: u64) -> Option<f64> {
+    if baseline_tokens == 0 {
+        None
+    } else {
+        Some(measured_tokens as f64 / baseline_tokens as f64)
+    }
+}

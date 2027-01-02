@@ -1,14 +1,21 @@
 use crate::gui::theme::Theme;
-use crate::gui::view::{DEFAULT_AUDIT_PAGE_SIZE, MieruTokView};
-use gpui::{Context, FontWeight, Hsla, MouseButton, SharedString, div, prelude::*, px};
+use crate::gui::view::MieruTokView;
+use gpui::{
+    Context, FontWeight, Hsla, MouseButton, SharedString, div, prelude::*, px, uniform_list,
+};
+use mierutok::core::audit::{AuditSortColumn, AuditSortDir};
+use mierutok::core::compare::LIVE_AFTER_KEY;
 use mierutok::core::health::{HealthGrade, evaluate_health};
 use mierutok::core::models::{
-    AgentKind, CostCategory, FirstTurnCompare, GroupCostSummary, Lang, MetricDelta, Severity,
+    AgentKind, AuditReport, CostCategory, FirstTurnCompare, GroupCostSummary, Lang, MetricDelta,
+    Severity,
 };
 use mierutok::core::prescribe::fmt_num;
 use mierutok::core::preset::ordered_preset_names;
+use mierutok::core::profile::{baseline_ratio, map_snapshot_markers};
 use mierutok::core::simulator::{ScanPhase, SimFilter, SimToggleKind, evaluate_simulation};
 use mierutok::render::terminal::{fmt_compact_k, fmt_signed};
+use std::collections::BTreeMap;
 
 // ============================================================================
 // Tab 1: Overview
@@ -21,6 +28,13 @@ pub fn render_overview(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
     let prof = &report.profile;
     let health = evaluate_health(audit, prof, view.lang);
     let has_warnings = !audit.warnings.is_empty() || prof.parse_warnings > 0;
+    let show_onboarding = !view.settings.onboarding_dismissed;
+    let is_empty_env = audit.items.is_empty();
+    let days_label = if prof.days == 0 {
+        if is_ja { "全期間".to_string() } else { "All".to_string() }
+    } else {
+        format!("{}d", prof.days)
+    };
 
     div()
         .id("tab-scroll-overview")
@@ -31,8 +45,22 @@ pub fn render_overview(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
         .flex()
         .flex_col()
         .gap(px(16.0))
+        // Optional First-Run Onboarding Guide (dismissible, persisted in settings.json)
+        .when(show_onboarding, |el| {
+            el.child(render_onboarding_card(
+                t,
+                audit.by_agent.len(),
+                view.snapshots.len(),
+                is_ja,
+                cx,
+            ))
+        })
+        // Empty environment notice when zero agent configs were detected
+        .when(is_empty_env, |el| {
+            el.child(render_empty_env_card(t, is_ja, cx))
+        })
         // Row 0: Fixed-Cost X-Ray Health Bar
-        .child(render_health_xray_card(t, &health, view.lang, cx))
+        .child(render_health_xray_card(t, &health, view.lang, view.redact, cx))
         // Optional Warnings Banner (audit.warnings + profile.parse_warnings)
         .when(has_warnings, |el| {
             el.child(render_warnings_banner(
@@ -98,8 +126,7 @@ pub fn render_overview(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                         }
                     } else {
                         format!(
-                            "{}d • {} sessions / {} turns",
-                            prof.days,
+                            "{days_label} • {} sessions / {} turns",
                             prof.sessions_in_window,
                             fmt_num(prof.totals.turns)
                         )
@@ -419,10 +446,271 @@ pub fn render_overview(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
         )
 }
 
+fn render_onboarding_card(
+    t: Theme,
+    detected_agents: usize,
+    snapshot_count: usize,
+    is_ja: bool,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    div()
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(t.accent_soft)
+        .border_1()
+        .border_color(t.accent_border)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(pill_badge(
+                            if is_ja { "3秒ガイド" } else { "Quick Start" }.to_string(),
+                            t.accent_text,
+                            t.accent,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text_primary)
+                                .child(if is_ja {
+                                    "MieruTok の使い方 — AI エージェントの毎ターン固定費を安全にダイエット"
+                                } else {
+                                    "How to use MieruTok — Safely trim AI coding agent fixed token overhead"
+                                }),
+                        )
+                        .child(pill_badge(
+                            if is_ja {
+                                format!("検出エージェント {detected_agents} • スナップショット {snapshot_count}")
+                            } else {
+                                format!("{detected_agents} agents • {snapshot_count} snapshots")
+                            },
+                            t.text_secondary,
+                            t.card_bg,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("btn-onboarding-dismiss")
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.card_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_onboarding(cx);
+                        }))
+                        .child(if is_ja { "閉じる（今後表示しない）" } else { "Got it (Don't show again)" }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(onboarding_step_box(
+                    t,
+                    "1",
+                    if is_ja { "固定費レントゲンを確認" } else { "Inspect Fixed-Cost X-Ray" },
+                    if is_ja {
+                        "下のヘルスバーと処方箋で、重い MCP・重複スキル・長文ルールを 3 秒で特定します。"
+                    } else {
+                        "Spot heavy MCPs, duplicate skills, and bloated rules in 3 seconds from the health bar."
+                    },
+                ))
+                .child(onboarding_step_box(
+                    t,
+                    "2",
+                    if is_ja { "ダイエット試算で安全に削る" } else { "Simulate & Trim Safely" },
+                    if is_ja {
+                        "「ダイエット試算」で仮 ON/OFF を試し、自動バックアップ＋1クリック Undo 付きで適用できます。"
+                    } else {
+                        "Toggle items in Diet Simulator and apply with automatic backups plus 1-click Undo."
+                    },
+                ))
+                .child(onboarding_step_box(
+                    t,
+                    "3",
+                    if is_ja { "比較・診断カードで共有" } else { "Compare & Share X-Ray Card" },
+                    if is_ja {
+                        "スナップショットと現在値をライブ比較し、匿名化連動の PNG / Markdown 診断カードを出力できます。"
+                    } else {
+                        "Compare snapshots against Live state and export anonymized PNG / Markdown X-Ray cards."
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(rx_action_btn(
+                    t,
+                    SharedString::from("btn-onboard-sim"),
+                    if is_ja { "ダイエット試算を開く" } else { "Open Diet Simulator" }.to_string(),
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.jump_to_diet_simulator(cx);
+                    }),
+                ))
+                .when(snapshot_count == 0, |row| {
+                    row.child(rx_action_btn(
+                        t,
+                        SharedString::from("btn-onboard-snap"),
+                        if is_ja {
+                            "現在の状態を最初のスナップショット保存"
+                        } else {
+                            "Save First Snapshot Now"
+                        }
+                        .to_string(),
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.save_current_snapshot(cx);
+                        }),
+                    ))
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.text_muted)
+                        .child(if is_ja {
+                            "ヒント: Ctrl+K でコマンドパレット、Ctrl+1〜5 でタブ切替ができます"
+                        } else {
+                            "Tip: Press Ctrl+K for Command Palette, Ctrl+1..5 to switch tabs"
+                        }),
+                ),
+        )
+}
+
+fn onboarding_step_box(
+    t: Theme,
+    num: &'static str,
+    title: &'static str,
+    desc: &'static str,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(t.card_bg)
+        .border_1()
+        .border_color(t.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .rounded(px(9.0))
+                        .bg(t.accent_soft)
+                        .border_1()
+                        .border_color(t.accent_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.accent)
+                        .child(num),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text_primary)
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(t.text_secondary)
+                .child(desc),
+        )
+}
+
+fn render_empty_env_card(
+    t: Theme,
+    is_ja: bool,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    card(t)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(section_title(
+                    t,
+                    if is_ja {
+                        "ローカルの AI エージェント設定がまだ検出されていません"
+                    } else {
+                        "No local AI coding agent configs detected yet"
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(t.text_muted)
+                        .child(if is_ja {
+                            "MieruTok は ~/.gemini（Antigravity）、~/.codex（Codex）、~/.claude（Claude Code）配下のルール・スキル・MCP・セッションログを 100% ローカルで解析します。"
+                        } else {
+                            "MieruTok scans ~/.gemini (Antigravity), ~/.codex (Codex), and ~/.claude (Claude Code) locally with zero network telemetry."
+                        }),
+                ),
+        )
+        .child(rx_action_btn(
+            t,
+            SharedString::from("btn-empty-rescan"),
+            if is_ja { "再スキャン" } else { "Rescan" }.to_string(),
+            true,
+            cx.listener(|this, _, _, cx| {
+                this.start_scan(cx);
+            }),
+        ))
+}
+
 fn render_health_xray_card(
     t: Theme,
     health: &mierutok::core::health::HealthSummary,
     lang: Lang,
+    redact: bool,
     cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     let is_ja = lang == Lang::Ja;
@@ -565,6 +853,7 @@ fn render_health_xray_card(
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(section_title(
@@ -607,6 +896,60 @@ fn render_health_xray_card(
                                                     "ダイエット試算 →"
                                                 } else {
                                                     "Diet Simulator →"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-xray-save-png")
+                                                .flex_shrink_0()
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(px(999.0))
+                                                .bg(t.card_elevated)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .hover(|s| s.bg(t.card_hover))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_diagnosis_card_png_dialog(cx);
+                                                }))
+                                                .child(if is_ja {
+                                                    if redact {
+                                                        "診断カード PNG (匿名)"
+                                                    } else {
+                                                        "診断カード PNG"
+                                                    }
+                                                } else if redact {
+                                                    "Save Card PNG (Redacted)"
+                                                } else {
+                                                    "Save Card PNG"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-xray-copy-md")
+                                                .flex_shrink_0()
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(px(999.0))
+                                                .bg(t.card_elevated)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_secondary)
+                                                .hover(|s| s.bg(t.card_hover))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.copy_diagnosis_card_markdown(cx);
+                                                }))
+                                                .child(if is_ja {
+                                                    "Markdown コピー"
+                                                } else {
+                                                    "Copy Markdown"
                                                 }),
                                         ),
                                 )
@@ -1074,75 +1417,33 @@ fn rx_action_btn(
 }
 
 // ============================================================================
-// Tab 2: Context Audit
+// Tab 2: Context Audit (Sortable Columns + GPUI uniform_list Virtualization)
 // ============================================================================
 pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
     let report = view.report.as_ref().expect("report checked by caller");
     let audit = &report.audit;
-    let query = view.search_input.read(cx).text().trim().to_lowercase();
+    let filtered_indices = view.filtered_sorted_audit_indices(cx);
+    let total_matched = filtered_indices.len();
 
-    let filtered: Vec<(usize, &mierutok::core::models::FixedCostItem)> = audit
-        .items
+    let filtered_tok: u64 = filtered_indices
         .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            if !view.show_disabled && !item.enabled {
-                return false;
-            }
-            if let Some(a) = view.filter_agent
-                && item.agent != a
-            {
-                return false;
-            }
-            if let Some(c) = view.filter_category
-                && item.category != c
-            {
-                return false;
-            }
-            if view.issues_only && !item.is_duplicate && !item.is_long_description {
-                return false;
-            }
-            if !query.is_empty() {
-                let hit = item.name.to_lowercase().contains(&query)
-                    || item.group.to_lowercase().contains(&query)
-                    || item.path.to_lowercase().contains(&query);
-                if !hit {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-
-    let total_matched = filtered.len();
-    let visible_count = total_matched.min(view.audit_visible_limit.max(DEFAULT_AUDIT_PAGE_SIZE));
-    let hidden_count = total_matched.saturating_sub(visible_count);
-
-    let filtered_tok: u64 = filtered
-        .iter()
-        .filter(|(_, i)| i.enabled)
-        .map(|(_, i)| i.estimated_tokens)
+        .filter_map(|&idx| audit.items.get(idx))
+        .filter(|i| i.enabled)
+        .map(|i| i.estimated_tokens)
         .sum();
 
-    let count_summary = if hidden_count > 0 {
-        if is_ja {
-            format!(
-                "表示 {visible_count}/{total_matched} 件 • ~{} tok",
-                fmt_num(filtered_tok)
-            )
-        } else {
-            format!(
-                "Showing {visible_count}/{total_matched} • ~{} tok",
-                fmt_num(filtered_tok)
-            )
-        }
-    } else if is_ja {
-        format!("{total_matched} 件 • ~{} tok", fmt_num(filtered_tok))
+    let count_summary = if is_ja {
+        format!("{total_matched} 件 (仮想化リスト) • ~{} tok", fmt_num(filtered_tok))
     } else {
-        format!("{total_matched} items • ~{} tok", fmt_num(filtered_tok))
+        format!("{total_matched} items (virtualized) • ~{} tok", fmt_num(filtered_tok))
     };
+
+    let selected_item = view
+        .selected_audit_index
+        .filter(|&idx| idx < audit.items.len());
+    let indices_for_list = filtered_indices.clone();
 
     div()
         .flex_1()
@@ -1183,7 +1484,6 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                             view.issues_only,
                             cx.listener(|this, _, _, cx| {
                                 this.issues_only = !this.issues_only;
-                                this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
                                 cx.notify();
                             }),
                         ))
@@ -1198,7 +1498,6 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                             view.show_disabled,
                             cx.listener(|this, _, _, cx| {
                                 this.show_disabled = !this.show_disabled;
-                                this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
                                 cx.notify();
                             }),
                         ))
@@ -1318,14 +1617,14 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                 .text_size(px(11.0))
                                 .text_color(t.text_muted)
                                 .child(if is_ja {
-                                    "行クリックで詳細展開・ファイル即開き"
+                                    "列見出しクリックでソート • 行クリックで詳細・ファイル即開き"
                                 } else {
-                                    "Click a row to expand details & open file"
+                                    "Click headers to sort • Click row for details & open file"
                                 }),
                         ),
                 ),
         )
-        // Table Container
+        // Table Container with Sortable Headers + Virtualized uniform_list
         .child(
             card(t)
                 .flex_1()
@@ -1346,94 +1645,124 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_muted)
                         .child(div().w(px(18.0)).flex_shrink_0())
-                        .child(div().w(px(90.0)).flex_shrink_0().child("Agent"))
-                        .child(div().w(px(136.0)).flex_shrink_0().child("Category / Tags"))
-                        .child(div().w(px(210.0)).flex_shrink_0().child("Name"))
+                        .child(sort_header_cell(
+                            t,
+                            "sort-col-agent",
+                            if is_ja { "エージェント" } else { "Agent" },
+                            90.0,
+                            false,
+                            AuditSortColumn::Agent,
+                            view.audit_sort_col,
+                            view.audit_sort_dir,
+                            cx,
+                        ))
+                        .child(sort_header_cell(
+                            t,
+                            "sort-col-cat",
+                            if is_ja { "カテゴリ / タグ" } else { "Category / Tags" },
+                            140.0,
+                            false,
+                            AuditSortColumn::Category,
+                            view.audit_sort_col,
+                            view.audit_sort_dir,
+                            cx,
+                        ))
+                        .child(sort_header_cell(
+                            t,
+                            "sort-col-name",
+                            if is_ja { "名前" } else { "Name" },
+                            210.0,
+                            false,
+                            AuditSortColumn::Name,
+                            view.audit_sort_col,
+                            view.audit_sort_dir,
+                            cx,
+                        ))
                         .child(div().flex_1().min_w_0().child("Path"))
-                        .child(
-                            div()
-                                .w(px(92.0))
-                                .flex_shrink_0()
-                                .text_right()
-                                .child("Fixed Tok"),
-                        )
-                        .child(
-                            div()
-                                .w(px(92.0))
-                                .flex_shrink_0()
-                                .text_right()
-                                .child("Lazy Pot."),
-                        ),
+                        .child(sort_header_cell(
+                            t,
+                            "sort-col-fixed",
+                            "Fixed Tok",
+                            98.0,
+                            true,
+                            AuditSortColumn::FixedTokens,
+                            view.audit_sort_col,
+                            view.audit_sort_dir,
+                            cx,
+                        ))
+                        .child(sort_header_cell(
+                            t,
+                            "sort-col-lazy",
+                            "Lazy Pot.",
+                            98.0,
+                            true,
+                            AuditSortColumn::LazyPotential,
+                            view.audit_sort_col,
+                            view.audit_sort_dir,
+                            cx,
+                        )),
                 )
-                .child(
+                .child(if total_matched == 0 {
                     div()
-                        .id("audit-items-scroll")
                         .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .children(filtered.into_iter().take(visible_count).map(|(orig_idx, item)| {
-                            let row_dim = !item.enabled;
-                            let row_key = format!(
-                                "{}:{:?}:{}:{}",
-                                item.agent.display_name(),
-                                item.category,
-                                item.name,
-                                orig_idx
-                            );
-                            let is_expanded =
-                                view.expanded_audit_key.as_deref() == Some(row_key.as_str());
-                            let toggle_key = row_key.clone();
-
-                            // Find matching duplicate skill group if this item is marked duplicate
-                            let dup_group = if item.is_duplicate {
-                                audit.duplicate_skills.iter().find(|g| {
-                                    g.agent == item.agent
-                                        && g.name.eq_ignore_ascii_case(&item.name)
-                                })
-                            } else {
-                                None
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(t.text_muted)
+                        .child(if is_ja {
+                            "条件に一致する項目がありません。"
+                        } else {
+                            "No matching audit items."
+                        })
+                        .into_any_element()
+                } else {
+                    uniform_list(
+                        "audit-virtual-list",
+                        total_matched,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let t = this.theme;
+                            let lang = this.lang;
+                            let Some(rep) = &this.report else {
+                                return Vec::new();
                             };
+                            let mut rows = Vec::with_capacity(range.len());
+                            for list_idx in range {
+                                let Some(&orig_idx) = indices_for_list.get(list_idx) else {
+                                    continue;
+                                };
+                                let Some(item) = rep.audit.items.get(orig_idx) else {
+                                    continue;
+                                };
+                                let row_dim = !item.enabled;
+                                let is_selected = this.selected_audit_index == Some(orig_idx);
 
-                            let chars_per_tok = if item.estimated_tokens > 0 {
-                                item.chars as f64 / item.estimated_tokens as f64
-                            } else {
-                                0.0
-                            };
-                            let total_tools = item.eager_tool_count + item.lazy_tool_count;
-                            let item_path_copy = item.path.clone();
-
-                            div()
-                                .flex()
-                                .flex_col()
-                                .rounded(px(5.0))
-                                .border_b_1()
-                                .border_color(if is_expanded {
-                                    t.accent_border
-                                } else {
-                                    t.border_subtle
-                                })
-                                .bg(if is_expanded {
-                                    t.card_elevated
-                                } else {
-                                    t.card_bg
-                                })
-                                .child(
+                                rows.push(
                                     div()
                                         .id(SharedString::from(format!("audit-row-{orig_idx}")))
+                                        .h(px(34.0))
+                                        .w_full()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .py(px(6.0))
                                         .px(px(4.0))
                                         .rounded(px(4.0))
+                                        .border_b_1()
+                                        .border_color(if is_selected {
+                                            t.accent_border
+                                        } else {
+                                            t.border_subtle
+                                        })
+                                        .bg(if is_selected {
+                                            t.accent_soft
+                                        } else {
+                                            t.card_bg
+                                        })
                                         .hover(|s| s.bg(t.card_hover))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_audit_row(toggle_key.clone(), cx);
+                                            this.select_audit_row(orig_idx, cx);
                                         }))
                                         .text_size(px(12.0))
                                         .child(
@@ -1442,12 +1771,12 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                                 .flex_shrink_0()
                                                 .text_center()
                                                 .text_size(px(11.0))
-                                                .text_color(if is_expanded {
+                                                .text_color(if is_selected {
                                                     t.accent
                                                 } else {
                                                     t.text_muted
                                                 })
-                                                .child(if is_expanded { "▾" } else { "▸" }),
+                                                .child(if is_selected { "▾" } else { "▸" }),
                                         )
                                         .child(
                                             div()
@@ -1462,14 +1791,15 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                         )
                                         .child(
                                             div()
-                                                .w(px(136.0))
+                                                .w(px(140.0))
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .flex()
                                                 .flex_row()
-                                                .flex_wrap()
+                                                .items_center()
                                                 .gap(px(4.0))
                                                 .child(pill_badge(
-                                                    item.category.label(view.lang).to_string(),
+                                                    item.category.label(lang).to_string(),
                                                     t.text_secondary,
                                                     t.card_elevated,
                                                 ))
@@ -1513,7 +1843,7 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                                 } else {
                                                     t.text_primary
                                                 })
-                                                .child(truncate_chars(&item.name, 28)),
+                                                .child(truncate_chars(&item.name, 26)),
                                         )
                                         .child(
                                             div()
@@ -1522,11 +1852,11 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                                 .overflow_hidden()
                                                 .text_size(px(11.0))
                                                 .text_color(t.text_muted)
-                                                .child(item.path.clone()),
+                                                .child(truncate_chars(&item.path, 68)),
                                         )
                                         .child(
                                             div()
-                                                .w(px(92.0))
+                                                .w(px(98.0))
                                                 .flex_shrink_0()
                                                 .text_right()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1542,7 +1872,7 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                         )
                                         .child(
                                             div()
-                                                .w(px(92.0))
+                                                .w(px(98.0))
                                                 .flex_shrink_0()
                                                 .text_right()
                                                 .text_color(if item.lazy_potential_tokens > 0 {
@@ -1559,359 +1889,364 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                                                     "-".to_string()
                                                 }),
                                         ),
-                                )
-                                .when(is_expanded, |el| {
-                                    let dup_entries: Vec<String> = dup_group
-                                        .map(|g| {
-                                            g.entries
-                                                .iter()
-                                                .map(|e| {
-                                                    format!(
-                                                        "{} ({} tok) — {}",
-                                                        e.group,
-                                                        fmt_num(e.estimated_tokens),
-                                                        e.path
-                                                    )
-                                                })
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    let dup_wasted =
-                                        dup_group.map(|g| g.wasted_tokens).unwrap_or(0);
-                                    let desc_savable =
-                                        (item.description_tokens as f64 * 0.70).round() as u64;
-                                    let desc_after =
-                                        item.description_tokens.saturating_sub(desc_savable);
-
-                                    el.child(
-                                        div()
-                                            .mx(px(10.0))
-                                            .mb(px(8.0))
-                                            .p(px(12.0))
-                                            .rounded(px(7.0))
-                                            .bg(t.card_bg)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(8.0))
-                                            // Full Path + Action Buttons
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(2.0))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(10.5))
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(t.text_muted)
-                                                                    .child(if is_ja {
-                                                                        "フルパス"
-                                                                    } else {
-                                                                        "Full Path"
-                                                                    }),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .text_color(t.text_primary)
-                                                                    .child(item.path.clone()),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .flex_shrink_0()
-                                                            .child(rx_action_btn(
-                                                                t,
-                                                                SharedString::from(format!(
-                                                                    "audit-open-file-{orig_idx}"
-                                                                )),
-                                                                if is_ja {
-                                                                    "ファイルを開く".to_string()
-                                                                } else {
-                                                                    "Open File".to_string()
-                                                                },
-                                                                true,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    this.open_audit_item_path(
-                                                                        orig_idx, false, cx,
-                                                                    );
-                                                                }),
-                                                            ))
-                                                            .child(rx_action_btn(
-                                                                t,
-                                                                SharedString::from(format!(
-                                                                    "audit-open-dir-{orig_idx}"
-                                                                )),
-                                                                if is_ja {
-                                                                    "フォルダを開く".to_string()
-                                                                } else {
-                                                                    "Open Folder".to_string()
-                                                                },
-                                                                false,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    this.open_audit_item_path(
-                                                                        orig_idx, true, cx,
-                                                                    );
-                                                                }),
-                                                            ))
-                                                            .child(rx_action_btn(
-                                                                t,
-                                                                SharedString::from(format!(
-                                                                    "audit-copy-path-{orig_idx}"
-                                                                )),
-                                                                if is_ja {
-                                                                    "パスをコピー".to_string()
-                                                                } else {
-                                                                    "Copy Path".to_string()
-                                                                },
-                                                                false,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    this.copy_path_to_clipboard(
-                                                                        item_path_copy.clone(),
-                                                                        cx,
-                                                                    );
-                                                                }),
-                                                            )),
-                                                    ),
-                                            )
-                                            // Metadata & Token Estimation Basis
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(14.0))
-                                                    .text_size(px(11.5))
-                                                    .child(stat_inline(
-                                                        t,
-                                                        if is_ja { "グループ:" } else { "Group:" },
-                                                        item.group.clone(),
-                                                        t.text_primary,
-                                                    ))
-                                                    .child(stat_inline(
-                                                        t,
-                                                        if is_ja { "状態:" } else { "State:" },
-                                                        if item.enabled {
-                                                            if is_ja { "有効 (ON)" } else { "Enabled" }
-                                                        } else if is_ja {
-                                                            "無効/退避 (OFF)"
-                                                        } else {
-                                                            "Disabled"
-                                                        }
-                                                        .to_string(),
-                                                        if item.enabled {
-                                                            t.success
-                                                        } else {
-                                                            t.text_muted
-                                                        },
-                                                    ))
-                                                    .child(stat_inline(
-                                                        t,
-                                                        if is_ja { "算出根拠:" } else { "Estimate:" },
-                                                        format!(
-                                                            "{} chars → {} tok ({:.1} ch/tok)",
-                                                            fmt_num(item.chars),
-                                                            fmt_num(item.estimated_tokens),
-                                                            chars_per_tok
-                                                        ),
-                                                        t.accent,
-                                                    ))
-                                                    .when(item.lazy_potential_tokens > 0, |row| {
-                                                        row.child(stat_inline(
-                                                            t,
-                                                            if is_ja {
-                                                                "Lazy 展開候補:"
-                                                            } else {
-                                                                "Lazy Potential:"
-                                                            },
-                                                            format!(
-                                                                "{} chars → +{} tok",
-                                                                fmt_num(item.lazy_potential_chars),
-                                                                fmt_num(item.lazy_potential_tokens)
-                                                            ),
-                                                            t.warning,
-                                                        ))
-                                                    })
-                                                    .when(total_tools > 0, |row| {
-                                                        row.child(stat_inline(
-                                                            t,
-                                                            if is_ja {
-                                                                "MCP ツール内訳:"
-                                                            } else {
-                                                                "MCP Tools:"
-                                                            },
-                                                            format!(
-                                                                "Eager {} / Lazy {} (計 {})",
-                                                                item.eager_tool_count,
-                                                                item.lazy_tool_count,
-                                                                total_tools
-                                                            ),
-                                                            t.purple,
-                                                        ))
-                                                    }),
-                                            )
-                                            // Duplicate Skill Diagnostics
-                                            .when(!dup_entries.is_empty(), |box_el| {
-                                                box_el.child(
-                                                    div()
-                                                        .p(px(8.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(t.danger_bg)
-                                                        .border_1()
-                                                        .border_color(t.danger)
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(3.0))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(t.danger)
-                                                                .child(if is_ja {
-                                                                    format!(
-                                                                        "重複スキル検出: 複数パスに同名登録（無駄コスト ~{} tok/ターン）",
-                                                                        fmt_num(dup_wasted)
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "Duplicate skill registered in multiple locations (~{} wasted tok/turn)",
-                                                                        fmt_num(dup_wasted)
-                                                                    )
-                                                                }),
-                                                        )
-                                                        .children(dup_entries.into_iter().map(
-                                                            |line| {
-                                                                div()
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(t.text_secondary)
-                                                                    .child(format!("• {line}"))
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            // Long Description Trim Preview
-                                            .when(item.is_long_description, |box_el| {
-                                                box_el.child(
-                                                    div()
-                                                        .p(px(8.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(t.warning_bg)
-                                                        .border_1()
-                                                        .border_color(t.warning)
-                                                        .text_size(px(11.5))
-                                                        .text_color(t.warning)
-                                                        .child(if is_ja {
-                                                            format!(
-                                                                "長文 description ({} tok): 1〜2行の簡潔な要約にスリム化すると ~{} tok → ~{} tok（約 -{} tok/ターン削減見込）",
-                                                                fmt_num(item.description_tokens),
-                                                                fmt_num(item.description_tokens),
-                                                                fmt_num(desc_after),
-                                                                fmt_num(desc_savable)
-                                                            )
-                                                        } else {
-                                                            format!(
-                                                                "Long description ({} tok): trimming to 1-2 lines can reduce ~{} → ~{} tok (~-{} tok/turn)",
-                                                                fmt_num(item.description_tokens),
-                                                                fmt_num(item.description_tokens),
-                                                                fmt_num(desc_after),
-                                                                fmt_num(desc_savable)
-                                                            )
-                                                        }),
-                                                )
-                                            }),
-                                    )
-                                })
-                        }))
-                        // Pagination / Show All bar so zero items are silently truncated
-                        .when(hidden_count > 0, |el| {
-                            el.child(
-                                div()
-                                    .mt(px(8.0))
-                                    .p(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(t.card_elevated)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(t.text_secondary)
-                                            .child(if is_ja {
-                                                format!(
-                                                    "全 {total_matched} 件中 {visible_count} 件を表示中（残り {hidden_count} 件）"
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Showing {visible_count} of {total_matched} items ({hidden_count} more)"
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(rx_action_btn(
-                                                t,
-                                                SharedString::from("btn-audit-load-more"),
-                                                if is_ja {
-                                                    format!("+{DEFAULT_AUDIT_PAGE_SIZE} 件表示")
-                                                } else {
-                                                    format!("Show +{DEFAULT_AUDIT_PAGE_SIZE}")
-                                                },
-                                                false,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.show_more_audit_rows(
-                                                        total_matched,
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ))
-                                            .child(rx_action_btn(
-                                                t,
-                                                SharedString::from("btn-audit-show-all"),
-                                                if is_ja {
-                                                    format!("全 {total_matched} 件を表示")
-                                                } else {
-                                                    format!("Show All ({total_matched})")
-                                                },
-                                                true,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.show_more_audit_rows(
-                                                        total_matched,
-                                                        true,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )),
-                                    ),
-                            )
+                                );
+                            }
+                            rows
                         }),
+                    )
+                    .track_scroll(&view.audit_scroll_handle)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .into_any_element()
+                })
+                // Docked Item Detail Inspector Drawer (preserves uniform_list virtualization)
+                .when_some(selected_item, |el, orig_idx| {
+                    el.child(render_audit_detail_drawer(
+                        t,
+                        audit,
+                        orig_idx,
+                        is_ja,
+                        cx,
+                    ))
+                }),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sort_header_cell(
+    t: Theme,
+    id: &'static str,
+    label: &'static str,
+    width: f32,
+    align_right: bool,
+    col: AuditSortColumn,
+    active_col: AuditSortColumn,
+    active_dir: AuditSortDir,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    let is_active = active_col == col;
+    let text = if is_active {
+        format!("{label} {}", active_dir.arrow())
+    } else {
+        label.to_string()
+    };
+    let mut cell = div()
+        .id(id)
+        .w(px(width))
+        .flex_shrink_0()
+        .px(px(4.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .text_color(if is_active { t.accent } else { t.text_muted })
+        .hover(|s| s.bg(t.card_elevated).text_color(t.text_primary))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_audit_sort(col, cx);
+        }));
+    if align_right {
+        cell = cell.text_right();
+    }
+    cell.child(text)
+}
+
+fn render_audit_detail_drawer(
+    t: Theme,
+    audit: &AuditReport,
+    orig_idx: usize,
+    is_ja: bool,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    let item = &audit.items[orig_idx];
+    let dup_group = if item.is_duplicate {
+        audit
+            .duplicate_skills
+            .iter()
+            .find(|g| g.agent == item.agent && g.name.eq_ignore_ascii_case(&item.name))
+    } else {
+        None
+    };
+    let dup_entries: Vec<String> = dup_group
+        .map(|g| {
+            g.entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{} ({} tok) — {}",
+                        e.group,
+                        fmt_num(e.estimated_tokens),
+                        e.path
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dup_wasted = dup_group.map(|g| g.wasted_tokens).unwrap_or(0);
+    let chars_per_tok = if item.estimated_tokens > 0 {
+        item.chars as f64 / item.estimated_tokens as f64
+    } else {
+        0.0
+    };
+    let total_tools = item.eager_tool_count + item.lazy_tool_count;
+    let desc_savable = (item.description_tokens as f64 * 0.70).round() as u64;
+    let desc_after = item.description_tokens.saturating_sub(desc_savable);
+    let item_path_copy = item.path.clone();
+
+    div()
+        .mt(px(4.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(t.card_elevated)
+        .border_1()
+        .border_color(t.accent_border)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text_primary)
+                                        .child(item.name.clone()),
+                                )
+                                .child(pill_badge(
+                                    item.agent.display_name().to_string(),
+                                    t.accent,
+                                    t.accent_soft,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .child(item.path.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(rx_action_btn(
+                            t,
+                            SharedString::from(format!("audit-open-file-{orig_idx}")),
+                            if is_ja {
+                                "ファイルを開く".to_string()
+                            } else {
+                                "Open File".to_string()
+                            },
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_audit_item_path(orig_idx, false, cx);
+                            }),
+                        ))
+                        .child(rx_action_btn(
+                            t,
+                            SharedString::from(format!("audit-open-dir-{orig_idx}")),
+                            if is_ja {
+                                "フォルダを開く".to_string()
+                            } else {
+                                "Open Folder".to_string()
+                            },
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_audit_item_path(orig_idx, true, cx);
+                            }),
+                        ))
+                        .child(rx_action_btn(
+                            t,
+                            SharedString::from(format!("audit-copy-path-{orig_idx}")),
+                            if is_ja {
+                                "パスをコピー".to_string()
+                            } else {
+                                "Copy Path".to_string()
+                            },
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                this.copy_path_to_clipboard(item_path_copy.clone(), cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id("audit-drawer-close")
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(t.card_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(px(11.0))
+                                .text_color(t.text_muted)
+                                .hover(|s| s.bg(t.card_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_selected_audit_row(cx);
+                                }))
+                                .child("×"),
+                        ),
                 ),
         )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(14.0))
+                .text_size(px(11.5))
+                .child(stat_inline(
+                    t,
+                    if is_ja { "グループ:" } else { "Group:" },
+                    item.group.clone(),
+                    t.text_primary,
+                ))
+                .child(stat_inline(
+                    t,
+                    if is_ja { "状態:" } else { "State:" },
+                    if item.enabled {
+                        if is_ja { "有効 (ON)" } else { "Enabled" }
+                    } else if is_ja {
+                        "無効/退避 (OFF)"
+                    } else {
+                        "Disabled"
+                    }
+                    .to_string(),
+                    if item.enabled {
+                        t.success
+                    } else {
+                        t.text_muted
+                    },
+                ))
+                .child(stat_inline(
+                    t,
+                    if is_ja { "算出根拠:" } else { "Estimate:" },
+                    format!(
+                        "{} chars → {} tok ({:.1} ch/tok)",
+                        fmt_num(item.chars),
+                        fmt_num(item.estimated_tokens),
+                        chars_per_tok
+                    ),
+                    t.accent,
+                ))
+                .when(item.lazy_potential_tokens > 0, |row| {
+                    row.child(stat_inline(
+                        t,
+                        if is_ja {
+                            "Lazy 展開候補:"
+                        } else {
+                            "Lazy Potential:"
+                        },
+                        format!(
+                            "{} chars → +{} tok",
+                            fmt_num(item.lazy_potential_chars),
+                            fmt_num(item.lazy_potential_tokens)
+                        ),
+                        t.warning,
+                    ))
+                })
+                .when(total_tools > 0, |row| {
+                    row.child(stat_inline(
+                        t,
+                        if is_ja {
+                            "MCP ツール内訳:"
+                        } else {
+                            "MCP Tools:"
+                        },
+                        format!(
+                            "Eager {} / Lazy {} (計 {})",
+                            item.eager_tool_count, item.lazy_tool_count, total_tools
+                        ),
+                        t.purple,
+                    ))
+                }),
+        )
+        .when(!dup_entries.is_empty(), |box_el| {
+            box_el.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(t.danger_bg)
+                    .border_1()
+                    .border_color(t.danger)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.danger)
+                            .child(if is_ja {
+                                format!(
+                                    "重複スキル検出: 複数パスに同名登録（無駄コスト ~{} tok/ターン）",
+                                    fmt_num(dup_wasted)
+                                )
+                            } else {
+                                format!(
+                                    "Duplicate skill registered in multiple locations (~{} wasted tok/turn)",
+                                    fmt_num(dup_wasted)
+                                )
+                            }),
+                    )
+                    .children(dup_entries.into_iter().map(|line| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_secondary)
+                            .child(format!("• {line}"))
+                    })),
+            )
+        })
+        .when(item.is_long_description, |box_el| {
+            box_el.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(t.warning_bg)
+                    .border_1()
+                    .border_color(t.warning)
+                    .text_size(px(11.5))
+                    .text_color(t.warning)
+                    .child(if is_ja {
+                        format!(
+                            "長文 description ({} tok): 1〜2行の簡潔な要約にスリム化すると ~{} tok → ~{} tok（約 -{} tok/ターン削減見込）",
+                            fmt_num(item.description_tokens),
+                            fmt_num(item.description_tokens),
+                            fmt_num(desc_after),
+                            fmt_num(desc_savable)
+                        )
+                    } else {
+                        format!(
+                            "Long description ({} tok): trimming to 1-2 lines can reduce ~{} → ~{} tok (~-{} tok/turn)",
+                            fmt_num(item.description_tokens),
+                            fmt_num(item.description_tokens),
+                            fmt_num(desc_after),
+                            fmt_num(desc_savable)
+                        )
+                    }),
+            )
+        })
 }
 
 // ============================================================================
@@ -2918,36 +3253,96 @@ fn sim_filter_btn(
 }
 
 // ============================================================================
-// Tab 3: Session Profiler
+// Tab 4: Session Profiler (All Window, Baseline, Snapshot Markers, Hover Detail)
 // ============================================================================
 pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl IntoElement {
     let t = view.theme;
     let is_ja = view.lang == Lang::Ja;
-    let prof = &view.report.as_ref().expect("report checked by caller").profile;
+    let report = view.report.as_ref().expect("report checked by caller");
+    let audit = &report.audit;
+    let prof = &report.profile;
+    let baseline_tok = audit.total_estimated_tokens;
 
-    let daily_slice: Vec<_> = prof.by_day.iter().rev().take(14).rev().collect();
+    let max_days_bars = if view.days == 0 || view.days >= 30 {
+        30usize
+    } else {
+        14usize
+    };
+
+    let daily_slice: Vec<_> = prof.by_day.iter().rev().take(max_days_bars).rev().collect();
     let max_daily_in = daily_slice
         .iter()
         .map(|d| d.totals.total_input())
         .max()
         .unwrap_or(1)
         .max(1) as f32;
+    let avg_daily_in: u64 = if daily_slice.is_empty() {
+        0
+    } else {
+        let sum: u128 = daily_slice
+            .iter()
+            .map(|d| u128::from(d.totals.total_input()))
+            .sum();
+        (sum / daily_slice.len() as u128) as u64
+    };
 
     let mut cold_daily_slice: Vec<_> = prof
         .by_day
         .iter()
         .filter(|d| d.first_turn_stats.count > 0)
         .rev()
-        .take(14)
+        .take(max_days_bars)
         .collect();
     cold_daily_slice.reverse();
     let max_cold_med = cold_daily_slice
         .iter()
         .map(|d| d.first_turn_stats.median)
         .max()
-        .unwrap_or(1)
+        .unwrap_or(0)
+        .max(baseline_tok)
         .max(1) as f32;
     let ft = &prof.first_turn_stats;
+
+    let snap_pairs: Vec<(String, chrono::DateTime<chrono::Utc>)> = view
+        .snapshots
+        .iter()
+        .map(|s| (s.label.clone(), s.created_at))
+        .collect();
+    let cold_dates: Vec<String> = cold_daily_slice.iter().map(|d| d.date.clone()).collect();
+    let daily_dates: Vec<String> = daily_slice.iter().map(|d| d.date.clone()).collect();
+    let cold_snap_markers = map_snapshot_markers(&cold_dates, &snap_pairs);
+    let daily_snap_markers = map_snapshot_markers(&daily_dates, &snap_pairs);
+
+    let day_map: BTreeMap<&str, &mierutok::core::models::DailyStats> =
+        prof.by_day.iter().map(|d| (d.date.as_str(), d)).collect();
+
+    let (active_day_str, active_mode) = if let Some(h) = view.hovered_profiler_day.as_deref() {
+        (Some(h), if is_ja { "ホバー詳細" } else { "Hover" })
+    } else if let Some(p) = view.pinned_profiler_day.as_deref() {
+        (Some(p), if is_ja { "ピン留め" } else { "Pinned" })
+    } else {
+        (
+            cold_daily_slice
+                .last()
+                .or_else(|| daily_slice.last())
+                .map(|d| d.date.as_str()),
+            if is_ja { "最新日" } else { "Latest" },
+        )
+    };
+    let active_day_stats = active_day_str.and_then(|k| day_map.get(k).copied());
+    let active_day_snaps: Vec<String> = active_day_str
+        .map(|k| {
+            let mut merged = cold_snap_markers.get(k).cloned().unwrap_or_default();
+            if let Some(extra) = daily_snap_markers.get(k) {
+                for lbl in extra {
+                    if !merged.contains(lbl) {
+                        merged.push(lbl.clone());
+                    }
+                }
+            }
+            merged
+        })
+        .unwrap_or_default();
 
     div()
         .id("tab-scroll-profiler")
@@ -3015,16 +3410,23 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                                 .text_color(t.text_secondary)
                                 .child(if is_ja { "集計期間:" } else { "Window:" }),
                         )
-                        .children([7u32, 14, 30].into_iter().map(|d| {
+                        .children([7u32, 14, 30, 0].into_iter().map(|d| {
                             let active = view.days == d;
+                            let label = if d == 0 {
+                                if is_ja {
+                                    "全期間 (All)".to_string()
+                                } else {
+                                    "All".to_string()
+                                }
+                            } else if is_ja {
+                                format!("直近 {d} 日")
+                            } else {
+                                format!("Last {d}d")
+                            };
                             filter_pill(
                                 t,
                                 SharedString::from(format!("days-{d}")),
-                                if is_ja {
-                                    format!("直近 {d} 日")
-                                } else {
-                                    format!("Last {d}d")
-                                },
+                                label,
                                 active,
                                 cx.listener(move |this, _, _, cx| {
                                     this.set_days(d, cx);
@@ -3143,7 +3545,7 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                     t.success,
                 )),
         )
-        // Daily Cold-Start First-Turn Trend Bar Chart
+        // Daily Cold-Start First-Turn Trend Bar Chart (with Baseline, Snapshot Markers & Hover Inspector)
         .child(
             card(t)
                 .flex()
@@ -3155,6 +3557,8 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
                         .child(section_title(
                             t,
                             if is_ja {
@@ -3167,6 +3571,7 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(12.0))
                                 .text_size(px(11.0))
@@ -3178,9 +3583,38 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                                     } else {
                                         "Daily Median (input_tokens)"
                                     },
-                                )),
+                                ))
+                                .when(baseline_tok > 0, |row| {
+                                    let lbl = if is_ja {
+                                        format!("固定費基準線 (~{} tok)", fmt_compact_k(baseline_tok))
+                                    } else {
+                                        format!("Fixed Baseline (~{} tok)", fmt_compact_k(baseline_tok))
+                                    };
+                                    row.child(legend_dot_owned(t.warning, lbl))
+                                })
+                                .when(!cold_snap_markers.is_empty() || !daily_snap_markers.is_empty(), |row| {
+                                    row.child(legend_dot(
+                                        t.purple,
+                                        if is_ja {
+                                            "スナップショット境界"
+                                        } else {
+                                            "Snapshot Marker"
+                                        },
+                                    ))
+                                }),
                         ),
                 )
+                // Interactive Hover / Pin Detail Strip
+                .child(render_profiler_hover_strip(
+                    t,
+                    active_day_stats,
+                    active_mode,
+                    baseline_tok,
+                    &active_day_snaps,
+                    view.pinned_profiler_day.is_some(),
+                    is_ja,
+                    cx,
+                ))
                 .child(if cold_daily_slice.is_empty() {
                     div()
                         .py(px(18.0))
@@ -3193,65 +3627,183 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                         })
                         .into_any_element()
                 } else {
-                    let chart_h = 112.0_f32;
+                    let chart_h = 120.0_f32;
+                    let baseline_y = if baseline_tok > 0 {
+                        ((baseline_tok as f32 / max_cold_med) * chart_h).clamp(2.0, chart_h - 2.0)
+                    } else {
+                        0.0
+                    };
+                    let needs_scroll = cold_daily_slice.len() > 14;
+                    let scroll_min_w = (cold_daily_slice.len() as f32 * 52.0).max(1100.0);
+                    let active_key = active_day_str.map(str::to_string);
+
                     div()
-                        .h(px(168.0))
-                        .pt(px(6.0))
-                        .flex()
-                        .flex_row()
-                        .items_end()
-                        .gap(px(8.0))
-                        .children(cold_daily_slice.into_iter().map(|d| {
-                            let dft = &d.first_turn_stats;
-                            let bar_h =
-                                ((dft.median as f32 / max_cold_med) * chart_h).max(4.0);
-                            let short_day = d.date.get(5..).unwrap_or(&d.date).to_string();
+                        .id("profiler-cold-scroll")
+                        .w_full()
+                        .when(needs_scroll, |el| el.overflow_x_scroll())
+                        .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .relative()
+                                .when(!needs_scroll, |el| el.w_full())
+                                .when(needs_scroll, |el| el.w(px(scroll_min_w)))
+                                .h(px(196.0))
+                                .pt(px(22.0))
                                 .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(
+                                .flex_row()
+                                .items_end()
+                                .gap(px(6.0))
+                                .children(cold_daily_slice.into_iter().enumerate().map(|(idx, d)| {
+                                    let dft = &d.first_turn_stats;
+                                    let bar_h =
+                                        ((dft.median as f32 / max_cold_med) * chart_h).max(4.0);
+                                    let short_day = d.date.get(5..).unwrap_or(&d.date).to_string();
+                                    let date_for_hover = d.date.clone();
+                                    let date_for_click = d.date.clone();
+                                    let is_active = active_key.as_deref() == Some(d.date.as_str());
+                                    let snap_labels = cold_snap_markers.get(&d.date);
+                                    let has_snap = snap_labels.is_some();
+                                    let snap_badge = snap_labels.map(|v| {
+                                        if v.len() == 1 {
+                                            format!("◆ {}", truncate_chars(&v[0], 10))
+                                        } else {
+                                            format!("◆ {}+{}", truncate_chars(&v[0], 8), v.len() - 1)
+                                        }
+                                    });
+
                                     div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.accent)
-                                        .child(fmt_compact_k(dft.median)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(26.0))
-                                        .h(px(chart_h))
+                                        .id(SharedString::from(format!("cold-bar-{idx}")))
+                                        .relative()
+                                        .flex_1()
+                                        .min_w(px(44.0))
+                                        .px(px(2.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_active {
+                                            t.accent_soft
+                                        } else {
+                                            t.card_bg
+                                        })
+                                        .border_l_1()
+                                        .border_color(if has_snap {
+                                            t.purple
+                                        } else {
+                                            t.card_bg
+                                        })
+                                        .cursor_pointer()
+                                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                            if *hovered {
+                                                this.hovered_profiler_day =
+                                                    Some(date_for_hover.clone());
+                                            } else if this.hovered_profiler_day.as_deref()
+                                                == Some(date_for_hover.as_str())
+                                            {
+                                                this.hovered_profiler_day = None;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.pinned_profiler_day.as_deref()
+                                                == Some(date_for_click.as_str())
+                                            {
+                                                this.pinned_profiler_day = None;
+                                            } else {
+                                                this.pinned_profiler_day =
+                                                    Some(date_for_click.clone());
+                                            }
+                                            cx.notify();
+                                        }))
                                         .flex()
                                         .flex_col()
-                                        .justify_end()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .when_some(snap_badge, |col, tag| {
+                                            col.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-20.0))
+                                                    .left(px(0.0))
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.purple_bg)
+                                                    .border_1()
+                                                    .border_color(t.purple)
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.purple)
+                                                    .child(tag),
+                                            )
+                                        })
                                         .child(
                                             div()
-                                                .w_full()
-                                                .h(px(bar_h))
-                                                .rounded_t(px(3.0))
-                                                .bg(t.accent),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(t.text_muted)
-                                        .child(short_day),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(9.0))
-                                        .text_color(t.text_muted)
-                                        .child(format!("n={}", dft.count)),
-                                )
-                        }))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_active {
+                                                    t.text_primary
+                                                } else {
+                                                    t.accent
+                                                })
+                                                .child(fmt_compact_k(dft.median)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(26.0))
+                                                .h(px(chart_h))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(bar_h))
+                                                        .rounded_t(px(3.0))
+                                                        .bg(if is_active {
+                                                            t.success
+                                                        } else {
+                                                            t.accent
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(if is_active {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active {
+                                                    t.text_primary
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .child(short_day),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(t.text_muted)
+                                                .child(format!("n={}", dft.count)),
+                                        )
+                                }))
+                                // Horizontal Fixed-Cost Baseline Reference Line (rendered over bars cleanly)
+                                .when(baseline_tok > 0, |plot| {
+                                    let bottom_px = 36.0 + baseline_y;
+                                    plot.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom(px(bottom_px))
+                                            .h(px(2.0))
+                                            .bg(t.warning),
+                                    )
+                                }),
+                        )
                         .into_any_element()
                 }),
         )
-        // Daily Cache Efficiency Stacked Bar Chart
+        // Daily Cache Efficiency Stacked Bar Chart (with Snapshot Markers, Avg Baseline & Hover Sync)
         .child(
             card(t)
                 .flex()
@@ -3263,6 +3815,8 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
                         .child(section_title(
                             t,
                             if is_ja {
@@ -3280,7 +3834,15 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                                 .text_size(px(11.0))
                                 .text_color(t.text_muted)
                                 .child(legend_dot(t.success, "Cache Read"))
-                                .child(legend_dot(t.warning, "Uncached Input")),
+                                .child(legend_dot(t.warning, "Uncached Input"))
+                                .when(avg_daily_in > 0, |row| {
+                                    let lbl = if is_ja {
+                                        format!("日平均入力 ({})", fmt_compact_k(avg_daily_in))
+                                    } else {
+                                        format!("Daily Avg ({})", fmt_compact_k(avg_daily_in))
+                                    };
+                                    row.child(legend_dot_owned(t.accent, lbl))
+                                }),
                         ),
                 )
                 .child(if daily_slice.is_empty() {
@@ -3295,60 +3857,169 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                         })
                         .into_any_element()
                 } else {
-                    let chart_h = 136.0_f32;
+                    let chart_h = 132.0_f32;
+                    let avg_y = ((avg_daily_in as f32 / max_daily_in) * chart_h)
+                        .clamp(2.0, chart_h - 2.0);
+                    let needs_scroll = daily_slice.len() > 14;
+                    let scroll_min_w = (daily_slice.len() as f32 * 52.0).max(1100.0);
+                    let active_key = active_day_str.map(str::to_string);
+
                     div()
-                        .h(px(184.0))
-                        .pt(px(8.0))
-                        .flex()
-                        .flex_row()
-                        .items_end()
-                        .gap(px(8.0))
-                        .children(daily_slice.into_iter().map(|d| {
-                            let cache_h =
-                                ((d.totals.cache_read as f32 / max_daily_in) * chart_h).max(2.0);
-                            let uncached_h =
-                                ((d.totals.uncached_input as f32 / max_daily_in) * chart_h)
-                                    .max(if d.totals.uncached_input > 0 { 2.0 } else { 0.0 });
-                            let short_day = d.date.get(5..).unwrap_or(&d.date).to_string();
+                        .id("profiler-daily-scroll")
+                        .w_full()
+                        .when(needs_scroll, |el| el.overflow_x_scroll())
+                        .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
+                                .relative()
+                                .when(!needs_scroll, |el| el.w_full())
+                                .when(needs_scroll, |el| el.w(px(scroll_min_w)))
+                                .h(px(198.0))
+                                .pt(px(22.0))
                                 .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(
+                                .flex_row()
+                                .items_end()
+                                .gap(px(6.0))
+                                .children(daily_slice.into_iter().enumerate().map(|(idx, d)| {
+                                    let cache_h =
+                                        ((d.totals.cache_read as f32 / max_daily_in) * chart_h)
+                                            .max(2.0);
+                                    let uncached_h = ((d.totals.uncached_input as f32
+                                        / max_daily_in)
+                                        * chart_h)
+                                        .max(if d.totals.uncached_input > 0 { 2.0 } else { 0.0 });
+                                    let short_day = d.date.get(5..).unwrap_or(&d.date).to_string();
+                                    let date_for_hover = d.date.clone();
+                                    let date_for_click = d.date.clone();
+                                    let is_active = active_key.as_deref() == Some(d.date.as_str());
+                                    let snap_labels = daily_snap_markers.get(&d.date);
+                                    let has_snap = snap_labels.is_some();
+                                    let snap_badge = snap_labels.map(|v| {
+                                        if v.len() == 1 {
+                                            format!("◆ {}", truncate_chars(&v[0], 10))
+                                        } else {
+                                            format!("◆ {}+{}", truncate_chars(&v[0], 8), v.len() - 1)
+                                        }
+                                    });
+
                                     div()
-                                        .w(px(26.0))
-                                        .h(px(chart_h))
+                                        .id(SharedString::from(format!("daily-bar-{idx}")))
+                                        .relative()
+                                        .flex_1()
+                                        .min_w(px(44.0))
+                                        .px(px(2.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_active {
+                                            t.accent_soft
+                                        } else {
+                                            t.card_bg
+                                        })
+                                        .border_l_1()
+                                        .border_color(if has_snap {
+                                            t.purple
+                                        } else {
+                                            t.card_bg
+                                        })
+                                        .cursor_pointer()
+                                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                            if *hovered {
+                                                this.hovered_profiler_day =
+                                                    Some(date_for_hover.clone());
+                                            } else if this.hovered_profiler_day.as_deref()
+                                                == Some(date_for_hover.as_str())
+                                            {
+                                                this.hovered_profiler_day = None;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.pinned_profiler_day.as_deref()
+                                                == Some(date_for_click.as_str())
+                                            {
+                                                this.pinned_profiler_day = None;
+                                            } else {
+                                                this.pinned_profiler_day =
+                                                    Some(date_for_click.clone());
+                                            }
+                                            cx.notify();
+                                        }))
                                         .flex()
                                         .flex_col()
-                                        .justify_end()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .when_some(snap_badge, |col, tag| {
+                                            col.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-20.0))
+                                                    .left(px(0.0))
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.purple_bg)
+                                                    .border_1()
+                                                    .border_color(t.purple)
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.purple)
+                                                    .child(tag),
+                                            )
+                                        })
                                         .child(
                                             div()
-                                                .w_full()
-                                                .h(px(uncached_h))
-                                                .rounded_t(px(3.0))
-                                                .bg(t.warning),
+                                                .w(px(26.0))
+                                                .h(px(chart_h))
+                                                .flex()
+                                                .flex_col()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(uncached_h))
+                                                        .rounded_t(px(3.0))
+                                                        .bg(t.warning),
+                                                )
+                                                .child(
+                                                    div().w_full().h(px(cache_h)).bg(t.success),
+                                                ),
                                         )
                                         .child(
-                                            div().w_full().h(px(cache_h)).bg(t.success),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(t.text_muted)
-                                        .child(short_day),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text_secondary)
-                                        .child(format!("{:.0}%", d.cache_hit_rate)),
-                                )
-                        }))
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(if is_active {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active {
+                                                    t.text_primary
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .child(short_day),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_secondary)
+                                                .child(format!("{:.0}%", d.cache_hit_rate)),
+                                        )
+                                }))
+                                // Horizontal Daily Average Reference Line (rendered over bars cleanly)
+                                .when(avg_daily_in > 0, |plot| {
+                                    let bottom_px = 36.0 + avg_y;
+                                    plot.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom(px(bottom_px))
+                                            .h(px(1.5))
+                                            .bg(t.accent_border),
+                                    )
+                                }),
+                        )
                         .into_any_element()
                 }),
         )
@@ -3822,7 +4493,7 @@ pub fn render_presets_compare(
                                 ),
                         ),
                 )
-                // Before / After Pickers
+                // Before / After Pickers (After includes unsaved Live state)
                 .child(
                     div()
                         .flex()
@@ -3834,6 +4505,8 @@ pub fn render_presets_compare(
                             "before",
                             &view.snapshots,
                             view.before_snapshot.as_deref(),
+                            None,
+                            is_ja,
                             cx,
                         ))
                         .child(snapshot_picker_row(
@@ -3842,6 +4515,10 @@ pub fn render_presets_compare(
                             "after",
                             &view.snapshots,
                             view.after_snapshot.as_deref(),
+                            view.report
+                                .as_ref()
+                                .map(|r| r.audit.total_estimated_tokens),
+                            is_ja,
                             cx,
                         )),
                 )
@@ -4108,16 +4785,102 @@ fn render_compare_panel(view: &MieruTokView) -> impl IntoElement {
             .into_any_element();
     };
 
+    let is_live_after = view.after_snapshot.as_deref() == Some(LIVE_AFTER_KEY);
+    let fixed_before = cmp.fixed_tokens.before.max(0) as u64;
+    let fixed_after = cmp.fixed_tokens.after.max(0) as u64;
+    let fixed_max = fixed_before.max(fixed_after).max(1) as f32;
+    let fixed_badge_fg = if cmp.fixed_tokens.delta <= 0 {
+        t.success
+    } else {
+        t.danger
+    };
+    let fixed_badge_bg = if cmp.fixed_tokens.delta <= 0 {
+        t.success_bg
+    } else {
+        t.danger_bg
+    };
+
     div()
         .flex()
         .flex_col()
         .gap(px(10.0))
         .child(
             div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.accent)
-                .child(format!("{}  →  {}", cmp.before_label, cmp.after_label)),
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.accent)
+                                .child(format!("{}  →  {}", cmp.before_label, cmp.after_label)),
+                        )
+                        .when(is_live_after, |el| {
+                            el.child(pill_badge(
+                                if is_ja { "LIVE 比較中" } else { "LIVE COMPARE" }.to_string(),
+                                t.success,
+                                t.success_bg,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(fixed_badge_bg)
+                        .border_1()
+                        .border_color(fixed_badge_fg)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(fixed_badge_fg)
+                        .child(format!(
+                            "{:+.1}% ({} tok)",
+                            cmp.fixed_tokens.delta_pct,
+                            fmt_signed(cmp.fixed_tokens.delta)
+                        )),
+                ),
+        )
+        // Visual Before vs After Horizontal Bar Comparison
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(t.card_elevated)
+                .border_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(compare_bar_row(
+                    t,
+                    "Before",
+                    &cmp.before_label,
+                    fixed_before,
+                    fixed_max,
+                    t.warning,
+                ))
+                .child(compare_bar_row(
+                    t,
+                    "After",
+                    &cmp.after_label,
+                    fixed_after,
+                    fixed_max,
+                    if cmp.fixed_tokens.delta <= 0 {
+                        t.success
+                    } else {
+                        t.danger
+                    },
+                )),
         )
         .child(
             div()
@@ -4637,7 +5400,6 @@ fn agent_filter_btn(
         current == target,
         cx.listener(move |this, _, _, cx| {
             this.filter_agent = target;
-            this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
             cx.notify();
         }),
     )
@@ -4657,20 +5419,207 @@ fn cat_filter_btn(
         current == target,
         cx.listener(move |this, _, _, cx| {
             this.filter_category = target;
-            this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
             cx.notify();
         }),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_profiler_hover_strip(
+    t: Theme,
+    stats: Option<&mierutok::core::models::DailyStats>,
+    mode_badge: &'static str,
+    baseline_tok: u64,
+    snap_labels: &[String],
+    is_pinned: bool,
+    is_ja: bool,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    let Some(d) = stats else {
+        return div()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .bg(t.card_elevated)
+            .text_size(px(11.5))
+            .text_color(t.text_muted)
+            .child(if is_ja {
+                "バーにマウスを合わせると日別の詳細指標（初回ターン実測・セッション数・ベースライン比）を表示します"
+            } else {
+                "Hover or click any bar to inspect daily first-turn tokens, session count, and baseline ratio"
+            })
+            .into_any_element();
+    };
+
+    let dft = &d.first_turn_stats;
+    let ratio_text = if dft.count > 0 {
+        match baseline_ratio(dft.median, baseline_tok) {
+            Some(r) => {
+                let diff = dft.median as i64 - baseline_tok as i64;
+                format!("{:.2}x ({} tok)", r, fmt_signed(diff))
+            }
+            None => "-".to_string(),
+        }
+    } else {
+        "-".to_string()
+    };
+
+    div()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(7.0))
+        .bg(t.card_elevated)
+        .border_1()
+        .border_color(t.border_subtle)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(10.0))
+        .text_size(px(11.5))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.0))
+                .child(pill_badge(mode_badge.to_string(), t.accent, t.accent_soft))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.text_primary)
+                        .child(d.date.clone()),
+                )
+                .child(stat_inline(
+                    t,
+                    if is_ja { "初回中央値:" } else { "1st-Turn Med:" },
+                    if dft.count > 0 {
+                        format!(
+                            "{} tok (min {} / max {})",
+                            fmt_num(dft.median),
+                            fmt_compact_k(dft.min),
+                            fmt_compact_k(dft.max)
+                        )
+                    } else {
+                        "-".to_string()
+                    },
+                    t.accent,
+                ))
+                .child(stat_inline(
+                    t,
+                    if is_ja { "セッション:" } else { "Sessions:" },
+                    format!("{}", dft.count),
+                    t.text_primary,
+                ))
+                .child(stat_inline(
+                    t,
+                    if is_ja { "ベースライン比:" } else { "vs Baseline:" },
+                    ratio_text,
+                    t.warning,
+                ))
+                .child(stat_inline(
+                    t,
+                    if is_ja { "キャッシュ率:" } else { "Cache Hit:" },
+                    format!("{:.1}% ({}t)", d.cache_hit_rate, fmt_compact_k(d.totals.total_input())),
+                    t.success,
+                ))
+                .when(!snap_labels.is_empty(), |row| {
+                    row.child(pill_badge(
+                        format!("◆ {}", snap_labels.join(", ")),
+                        t.purple,
+                        t.purple_bg,
+                    ))
+                }),
+        )
+        .when(is_pinned, |row| {
+            row.child(
+                div()
+                    .id("btn-profiler-unpin")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(px(10.5))
+                    .text_color(t.text_secondary)
+                    .hover(|s| s.bg(t.card_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pinned_profiler_day = None;
+                        cx.notify();
+                    }))
+                    .child(if is_ja { "ピン解除" } else { "Unpin" }),
+            )
+        })
+        .into_any_element()
+}
+
+fn compare_bar_row(
+    t: Theme,
+    side: &'static str,
+    label: &str,
+    tokens: u64,
+    max_tokens: f32,
+    color: Hsla,
+) -> impl IntoElement {
+    let frac = (tokens as f32 / max_tokens).clamp(0.01, 1.0);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w(px(150.0))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_secondary)
+                .child(format!("{side}: {}", truncate_chars(label, 14))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h(px(14.0))
+                .rounded(px(4.0))
+                .bg(t.track_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(frac))
+                        .rounded(px(4.0))
+                        .bg(color),
+                ),
+        )
+        .child(
+            div()
+                .w(px(110.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(color)
+                .child(format!("{} tok", fmt_num(tokens))),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn snapshot_picker_row(
     t: Theme,
     title: &'static str,
     side: &'static str,
     snapshots: &[mierutok::core::snapshot::SnapshotMeta],
     selected: Option<&str>,
+    live_fixed_tokens: Option<u64>,
+    is_ja: bool,
     cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
+    let is_before = side == "before";
+    let live_active = selected == Some(LIVE_AFTER_KEY);
     div()
         .flex()
         .flex_row()
@@ -4686,10 +5635,55 @@ fn snapshot_picker_row(
                 .text_color(t.text_secondary)
                 .child(title),
         )
+        .when(!is_before, |row| {
+            let live_label = match live_fixed_tokens {
+                Some(tok) => {
+                    if is_ja {
+                        format!("● 現在 (Live: {}t)", fmt_num(tok))
+                    } else {
+                        format!("● Current (Live: {}t)", fmt_num(tok))
+                    }
+                }
+                None => {
+                    if is_ja {
+                        "● 現在 (Live)".to_string()
+                    } else {
+                        "● Current (Live)".to_string()
+                    }
+                }
+            };
+            row.child(
+                div()
+                    .id("snap-after-live")
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(999.0))
+                    .bg(if live_active {
+                        t.success_bg
+                    } else {
+                        t.card_elevated
+                    })
+                    .border_1()
+                    .border_color(if live_active { t.success } else { t.border })
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if live_active {
+                        t.success
+                    } else {
+                        t.text_primary
+                    })
+                    .hover(|s| s.bg(t.card_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_compare_pair(None, Some(LIVE_AFTER_KEY.to_string()), cx);
+                    }))
+                    .child(live_label),
+            )
+        })
         .children(snapshots.iter().take(10).map(|s| {
             let active = selected == Some(s.label.as_str());
             let label = s.label.clone();
-            let is_before = side == "before";
             filter_pill(
                 t,
                 SharedString::from(format!("snap-{side}-{}", s.label)),
@@ -4804,6 +5798,16 @@ fn stat_inline(t: Theme, label: &'static str, val: String, color: Hsla) -> impl 
 }
 
 fn legend_dot(color: Hsla, label: &'static str) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(div().w(px(9.0)).h(px(9.0)).rounded(px(2.0)).bg(color))
+        .child(label)
+}
+
+fn legend_dot_owned(color: Hsla, label: String) -> impl IntoElement {
     div()
         .flex()
         .flex_row()

@@ -4,9 +4,12 @@ use crate::gui::theme::{Theme, ThemeMode};
 use chrono::{DateTime, Utc};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    MouseButton, SharedString, Window, actions, div, prelude::*, px,
+    MouseButton, SharedString, UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
-use mierutok::core::compare::compare_snapshots_with_sessions;
+use mierutok::core::audit::{AuditSortColumn, AuditSortDir, sort_audit_indices};
+use mierutok::core::compare::{
+    LIVE_AFTER_KEY, compare_snapshot_with_live, compare_snapshots_with_sessions,
+};
 use mierutok::core::models::{
     AgentKind, CombinedReport, CompareReport, CostCategory, Lang, PresetPlan, ProfileReport,
 };
@@ -24,11 +27,12 @@ use mierutok::core::settings::{
 };
 use mierutok::core::simulator::{DietSimulatorState, ScanPhase, SimFilter, evaluate_simulation};
 use mierutok::core::snapshot::{SnapshotMeta, list_snapshots, load_snapshot, save_snapshot};
+use mierutok::core::watcher::ConfigFingerprint;
 use mierutok::core::{
     ScanConfig, build_audit_only_report, default_state_dir, merge_profile_into_report,
     project_report,
 };
-use mierutok::render::html;
+use mierutok::render::{card, html};
 use mierutok::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateError, UpdateInfo, current_epoch_secs,
     should_auto_check,
@@ -162,6 +166,10 @@ enum PaletteAction {
     ToggleTheme,
     ResetSimulator,
     SimMinimal,
+    SaveCardPng,
+    CopyCardMarkdown,
+    CompareWithLive,
+    ShowOnboarding,
     ExportHtml,
     PresetDryRun(String),
 }
@@ -183,6 +191,7 @@ struct ConfirmedActionOutcome {
 
 struct AuditStagePayload {
     raw_report: CombinedReport,
+    config_fingerprint: ConfigFingerprint,
     presets: PresetsFile,
     snapshots: Vec<SnapshotMeta>,
     backups: Vec<String>,
@@ -205,8 +214,6 @@ enum ScanEvent {
     ProfileProgress(ProfileProgress),
     ProfileReady(ProfileStagePayload),
 }
-
-pub const DEFAULT_AUDIT_PAGE_SIZE: usize = 200;
 
 pub struct MieruTokView {
     focus_handle: FocusHandle,
@@ -259,8 +266,20 @@ pub struct MieruTokView {
     pub show_disabled: bool,
     pub issues_only: bool,
     pub show_all_warnings: bool,
-    pub expanded_audit_key: Option<String>,
-    pub audit_visible_limit: usize,
+    pub audit_sort_col: AuditSortColumn,
+    pub audit_sort_dir: AuditSortDir,
+    pub audit_scroll_handle: UniformListScrollHandle,
+    pub selected_audit_index: Option<usize>,
+
+    // Profiler hover/pin inspector state
+    pub hovered_profiler_day: Option<String>,
+    pub pinned_profiler_day: Option<String>,
+
+    // Config change auto-detection state
+    config_fingerprint: Option<ConfigFingerprint>,
+    pending_fingerprint: Option<ConfigFingerprint>,
+    pub config_change_detected: bool,
+    pub changed_config_files: Vec<String>,
 
     // Command Palette (Ctrl+K) state
     pub palette_open: bool,
@@ -301,7 +320,6 @@ impl MieruTokView {
         cx.subscribe_in(&search_input, window, |this, _, ev: &SearchInputEvent, window, cx| {
             match ev {
                 SearchInputEvent::Changed => {
-                    this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
                     cx.notify();
                 }
                 SearchInputEvent::Submitted => cx.notify(),
@@ -431,8 +449,16 @@ impl MieruTokView {
             show_disabled: false,
             issues_only: false,
             show_all_warnings: false,
-            expanded_audit_key: None,
-            audit_visible_limit: DEFAULT_AUDIT_PAGE_SIZE,
+            audit_sort_col: AuditSortColumn::FixedTokens,
+            audit_sort_dir: AuditSortDir::Desc,
+            audit_scroll_handle: UniformListScrollHandle::new(),
+            selected_audit_index: None,
+            hovered_profiler_day: None,
+            pinned_profiler_day: None,
+            config_fingerprint: None,
+            pending_fingerprint: None,
+            config_change_detected: false,
+            changed_config_files: Vec::new(),
             palette_open: false,
             palette_input,
             palette_selected: 0,
@@ -442,6 +468,7 @@ impl MieruTokView {
         };
         view.start_scan(cx);
         view.maybe_auto_check_updates(cx);
+        view.start_config_watcher(cx);
         view
     }
 
@@ -553,8 +580,8 @@ impl MieruTokView {
         } else if self.confirm_modal.is_some() {
             self.cancel_confirm(cx);
             window.focus(&self.focus_handle, cx);
-        } else if self.expanded_audit_key.is_some() {
-            self.expanded_audit_key = None;
+        } else if self.selected_audit_index.is_some() {
+            self.selected_audit_index = None;
             cx.notify();
         }
     }
@@ -666,6 +693,78 @@ impl MieruTokView {
                 action: PaletteAction::ResetSimulator,
             },
             PaletteCommand {
+                id: "act-card-png".into(),
+                title: if is_ja {
+                    "レントゲン診断カードを PNG 画像保存"
+                } else {
+                    "Save X-Ray Diagnosis Card (PNG)"
+                }
+                .into(),
+                subtitle: if is_ja {
+                    "現在の匿名化設定と連動した 1200×630 診断カードを書き出し"
+                } else {
+                    "Export a shareable 1200x630 PNG card honoring Redact mode"
+                }
+                .into(),
+                shortcut: "",
+                keywords: "card png image xray share 診断カード 画像 保存 レントゲン".into(),
+                action: PaletteAction::SaveCardPng,
+            },
+            PaletteCommand {
+                id: "act-card-md".into(),
+                title: if is_ja {
+                    "レントゲン診断カードを Markdown コピー"
+                } else {
+                    "Copy X-Ray Diagnosis Card (Markdown)"
+                }
+                .into(),
+                subtitle: if is_ja {
+                    "匿名化連動の診断サマリーをクリップボードへコピー"
+                } else {
+                    "Copy redacted/plain Markdown summary to clipboard"
+                }
+                .into(),
+                shortcut: "",
+                keywords: "card markdown copy clipboard share 診断カード コピー".into(),
+                action: PaletteAction::CopyCardMarkdown,
+            },
+            PaletteCommand {
+                id: "act-compare-live".into(),
+                title: if is_ja {
+                    "スナップショット vs 現在値 (Live) を比較"
+                } else {
+                    "Compare Snapshot vs Current (Live)"
+                }
+                .into(),
+                subtitle: if is_ja {
+                    "未保存の最新スキャン結果を After に指定して Before/After 比較"
+                } else {
+                    "Compare a past snapshot directly against the live unsaved scan"
+                }
+                .into(),
+                shortcut: "",
+                keywords: "compare live before after 現在値 ライブ 比較".into(),
+                action: PaletteAction::CompareWithLive,
+            },
+            PaletteCommand {
+                id: "act-onboarding".into(),
+                title: if is_ja {
+                    "初回スタートガイドを再表示"
+                } else {
+                    "Show Quick Start Guide"
+                }
+                .into(),
+                subtitle: if is_ja {
+                    "概要タブ上部の 3 ステップ案内を表示"
+                } else {
+                    "Re-open the 3-step onboarding card on Overview"
+                }
+                .into(),
+                shortcut: "",
+                keywords: "onboarding guide help start 初回 ガイド 使い方".into(),
+                action: PaletteAction::ShowOnboarding,
+            },
+            PaletteCommand {
                 id: "act-export-html".into(),
                 title: if is_ja { "総合レポートを HTML 出力" } else { "Export Full HTML Report" }.into(),
                 subtitle: if is_ja { "単一ファイル HTML を保存して開く" } else { "Save self-contained HTML report" }.into(),
@@ -761,6 +860,30 @@ impl MieruTokView {
             PaletteAction::SimMinimal => {
                 self.apply_sim_preset_preview("minimal", cx);
                 self.set_tab(ActiveTab::DietSimulator, cx);
+            }
+            PaletteAction::SaveCardPng => self.save_diagnosis_card_png_dialog(cx),
+            PaletteAction::CopyCardMarkdown => self.copy_diagnosis_card_markdown(cx),
+            PaletteAction::CompareWithLive => {
+                self.set_tab(ActiveTab::PresetsCompare, cx);
+                let before = self
+                    .before_snapshot
+                    .clone()
+                    .or_else(|| self.snapshots.first().map(|s| s.label.clone()));
+                if before.is_some() {
+                    self.select_compare_pair(before, Some(LIVE_AFTER_KEY.to_string()), cx);
+                } else {
+                    let msg = if self.lang == Lang::Ja {
+                        "比較するには先にスナップショットを 1 件保存してください".to_string()
+                    } else {
+                        "Save at least one snapshot first to compare with Live".to_string()
+                    };
+                    self.set_toast(msg, true, cx);
+                }
+            }
+            PaletteAction::ShowOnboarding => {
+                self.settings.onboarding_dismissed = false;
+                self.persist_settings();
+                self.set_tab(ActiveTab::Overview, cx);
             }
             PaletteAction::ExportHtml => self.export_html_dialog(false, true, cx),
             PaletteAction::PresetDryRun(name) => self.jump_to_preset_dry_run(name, cx),
@@ -943,6 +1066,8 @@ impl MieruTokView {
 
         let cfg = self.make_raw_scan_config();
         let lang = self.lang;
+        let redact = self.redact;
+        let home_dir = self.home_dir.clone();
         let state_dir = self.state_dir.clone();
         let selected_preset = self.selected_preset.clone();
         let prev_before = self.before_snapshot.clone();
@@ -954,8 +1079,9 @@ impl MieruTokView {
             .spawn(move || {
                 let total_start = Instant::now();
 
-                // Stage 1: Fast Audit + Presets + Snapshots + Backups (typically 10-50ms)
-                let raw_report = build_audit_only_report(&cfg, lang);
+                // Stage 1: Fast Audit + Config Fingerprint + Presets + Snapshots + Backups
+                let config_fingerprint = ConfigFingerprint::capture(&cfg);
+                let mut raw_report = build_audit_only_report(&cfg, lang);
                 let presets = load_presets(&state_dir).unwrap_or_else(|_| PresetsFile::built_in());
                 let snapshots = list_snapshots(&state_dir);
                 let backups = list_backups(&state_dir);
@@ -973,7 +1099,8 @@ impl MieruTokView {
                     pick_default_compare_pair(&snapshots, prev_before, prev_after);
 
                 let _ = tx.send_blocking(ScanEvent::AuditReady(AuditStagePayload {
-                    raw_report,
+                    raw_report: raw_report.clone(),
+                    config_fingerprint,
                     presets,
                     snapshots,
                     backups,
@@ -995,8 +1122,22 @@ impl MieruTokView {
                     }
                 });
 
+                let total_elapsed_ms = total_start.elapsed().as_millis() as u64;
+                merge_profile_into_report(&mut raw_report, profile.clone(), total_elapsed_ms, lang);
+                let live_projected = project_report(&raw_report, home_dir.as_deref(), redact, lang);
+
                 let session_first_turns = collect_session_first_turns(&cfg);
                 let compare = match (&before_label, &after_label) {
+                    (Some(b), Some(a)) if a == LIVE_AFTER_KEY => {
+                        load_snapshot(b, &state_dir).ok().map(|sb| {
+                            compare_snapshot_with_live(
+                                &sb,
+                                &live_projected,
+                                &session_first_turns,
+                                lang,
+                            )
+                        })
+                    }
                     (Some(b), Some(a)) => {
                         match (load_snapshot(b, &state_dir), load_snapshot(a, &state_dir)) {
                             (Ok(sb), Ok(sa)) => Some(compare_snapshots_with_sessions(
@@ -1012,7 +1153,7 @@ impl MieruTokView {
 
                 let _ = tx.send_blocking(ScanEvent::ProfileReady(ProfileStagePayload {
                     profile,
-                    total_elapsed_ms: total_start.elapsed().as_millis() as u64,
+                    total_elapsed_ms,
                     session_first_turns,
                     compare,
                     before_label,
@@ -1031,6 +1172,11 @@ impl MieruTokView {
                     match ev {
                         ScanEvent::AuditReady(stage1) => {
                             view.raw_report = Some(stage1.raw_report);
+                            view.config_fingerprint = Some(stage1.config_fingerprint);
+                            view.pending_fingerprint = None;
+                            view.config_change_detected = false;
+                            view.changed_config_files.clear();
+                            view.selected_audit_index = None;
                             view.presets = stage1.presets;
                             if !view.presets.presets.contains_key(&view.selected_preset)
                                 && let Some((first_name, _)) =
@@ -1515,8 +1661,7 @@ impl MieruTokView {
         self.filter_agent = None;
         self.filter_category = category;
         self.issues_only = issues_only;
-        self.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
-        self.expanded_audit_key = None;
+        self.selected_audit_index = None;
         if let Some(q) = query {
             self.search_input.update(cx, |i, cx| i.set_text(q, cx));
         } else {
@@ -1539,27 +1684,257 @@ impl MieruTokView {
         self.set_tab(ActiveTab::Profiler, cx);
     }
 
-    pub fn toggle_audit_row(&mut self, key: String, cx: &mut Context<Self>) {
+    pub fn set_audit_sort(&mut self, col: AuditSortColumn, cx: &mut Context<Self>) {
         if self.is_modal_blocking() {
             return;
         }
-        if self.expanded_audit_key.as_deref() == Some(key.as_str()) {
-            self.expanded_audit_key = None;
+        if self.audit_sort_col == col {
+            self.audit_sort_dir = self.audit_sort_dir.toggle();
         } else {
-            self.expanded_audit_key = Some(key);
+            self.audit_sort_col = col;
+            self.audit_sort_dir = col.default_dir();
         }
         cx.notify();
     }
 
-    pub fn show_more_audit_rows(&mut self, total: usize, show_all: bool, cx: &mut Context<Self>) {
-        if show_all {
-            self.audit_visible_limit = total.max(DEFAULT_AUDIT_PAGE_SIZE);
+    pub fn filtered_sorted_audit_indices(&self, cx: &Context<Self>) -> Vec<usize> {
+        let Some(report) = &self.report else {
+            return Vec::new();
+        };
+        let query = self.search_input.read(cx).text().trim().to_lowercase();
+        let mut indices: Vec<usize> = report
+            .audit
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if !self.show_disabled && !item.enabled {
+                    return false;
+                }
+                if let Some(a) = self.filter_agent
+                    && item.agent != a
+                {
+                    return false;
+                }
+                if let Some(c) = self.filter_category
+                    && item.category != c
+                {
+                    return false;
+                }
+                if self.issues_only && !item.is_duplicate && !item.is_long_description {
+                    return false;
+                }
+                if !query.is_empty() {
+                    let hit = item.name.to_lowercase().contains(&query)
+                        || item.group.to_lowercase().contains(&query)
+                        || item.path.to_lowercase().contains(&query);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        sort_audit_indices(
+            &report.audit.items,
+            &mut indices,
+            self.audit_sort_col,
+            self.audit_sort_dir,
+        );
+        indices
+    }
+
+    pub fn select_audit_row(&mut self, orig_idx: usize, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        if self.selected_audit_index == Some(orig_idx) {
+            self.selected_audit_index = None;
         } else {
-            self.audit_visible_limit = self
-                .audit_visible_limit
-                .saturating_add(DEFAULT_AUDIT_PAGE_SIZE);
+            self.selected_audit_index = Some(orig_idx);
         }
         cx.notify();
+    }
+
+    pub fn clear_selected_audit_row(&mut self, cx: &mut Context<Self>) {
+        if self.selected_audit_index.is_some() {
+            self.selected_audit_index = None;
+            cx.notify();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 3: Onboarding, Config Watcher, Diagnosis Card (PNG / Markdown)
+    // ------------------------------------------------------------------------
+    pub fn dismiss_onboarding(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.onboarding_dismissed {
+            self.settings.onboarding_dismissed = true;
+            self.persist_settings();
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_config_change_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(fp) = self.pending_fingerprint.take() {
+            self.config_fingerprint = Some(fp);
+        }
+        self.config_change_detected = false;
+        self.changed_config_files.clear();
+        cx.notify();
+    }
+
+    fn start_config_watcher(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+
+                let poll_inputs = this
+                    .read_with(cx, |view, _| {
+                        if view.scan_phase.is_scanning() || view.is_busy_action {
+                            return None;
+                        }
+                        let base = view.config_fingerprint.clone()?;
+                        Some((view.make_raw_scan_config(), base))
+                    })
+                    .ok();
+
+                let Some(maybe_inputs) = poll_inputs else {
+                    // View entity has been dropped; stop background watcher cleanly.
+                    break;
+                };
+                let Some((cfg, baseline)) = maybe_inputs else {
+                    continue;
+                };
+
+                let current_fp = cx
+                    .background_executor()
+                    .spawn(async move { ConfigFingerprint::capture(&cfg) })
+                    .await;
+
+                let changed = baseline.changed_names(&current_fp);
+                if !changed.is_empty() {
+                    let update_res = this.update(cx, |view, cx| {
+                        if !view.scan_phase.is_scanning() && !view.is_busy_action {
+                            view.pending_fingerprint = Some(current_fp);
+                            view.config_change_detected = true;
+                            view.changed_config_files = changed;
+                            cx.notify();
+                        }
+                    });
+                    if update_res.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn copy_diagnosis_card_markdown(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        let Some(rep) = &self.report else {
+            return;
+        };
+        let md = card::render_diagnosis_card_markdown(
+            rep,
+            self.lang,
+            self.home_dir.as_deref(),
+            self.redact,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        let msg = if self.lang == Lang::Ja {
+            if self.redact {
+                "レントゲン診断カード (Markdown・匿名化 ON) をクリップボードへコピーしました"
+                    .to_string()
+            } else {
+                "レントゲン診断カード (Markdown) をクリップボードへコピーしました".to_string()
+            }
+        } else if self.redact {
+            "Copied X-Ray diagnosis card (Markdown, Redacted) to clipboard".to_string()
+        } else {
+            "Copied X-Ray diagnosis card (Markdown) to clipboard".to_string()
+        };
+        self.set_toast(msg, false, cx);
+    }
+
+    pub fn save_diagnosis_card_png_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        let Some(rep) = self.report.clone() else {
+            return;
+        };
+
+        self.is_dialog_open = true;
+        cx.notify();
+
+        let lang = self.lang;
+        let redact = self.redact;
+        let home_dir = self.home_dir.clone();
+        let title = if lang == Lang::Ja {
+            "レントゲン診断カード (PNG) を保存"
+        } else {
+            "Save X-Ray Diagnosis Card (PNG)"
+        };
+
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .set_file_name("mierutok-xray-card.png")
+            .add_filter("PNG Image", &["png"]);
+
+        cx.spawn(async move |this, cx| {
+            let picked = dialog.save_file().await.map(|h| h.path().to_path_buf());
+            let write_result = match picked {
+                Some(path) => {
+                    let home_for_bg = home_dir.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let bytes = card::render_diagnosis_card_png(
+                                &rep,
+                                lang,
+                                home_for_bg.as_deref(),
+                                redact,
+                            )?;
+                            std::fs::write(&path, &bytes)
+                                .map_err(|e| format!("Failed to save PNG: {e}"))?;
+                            Ok::<PathBuf, String>(path)
+                        })
+                        .await;
+                    Some(res)
+                }
+                None => None,
+            };
+
+            let _ = this.update(cx, |view, cx| {
+                view.is_dialog_open = false;
+                if let Some(res) = write_result {
+                    match res {
+                        Ok(saved_path) => {
+                            let shown = redact_path(
+                                &saved_path,
+                                view.home_dir.as_deref(),
+                                view.redact,
+                            );
+                            let msg = if lang == Lang::Ja {
+                                format!("レントゲン診断カード PNG を保存しました: {shown}")
+                            } else {
+                                format!("Saved X-Ray diagnosis card PNG: {shown}")
+                            };
+                            view.set_toast(msg, false, cx);
+                        }
+                        Err(e) => view.set_toast(e, true, cx),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_audit_item_path(
@@ -1736,6 +2111,13 @@ impl MieruTokView {
                         Ok((label, snaps)) => {
                             view.snapshots = snaps;
                             view.snapshot_name_input.update(cx, |i, cx| i.clear(cx));
+                            if view.before_snapshot.is_none() {
+                                view.select_compare_pair(
+                                    Some(label.clone()),
+                                    Some(LIVE_AFTER_KEY.to_string()),
+                                    cx,
+                                );
+                            }
                             let msg = if lang == Lang::Ja {
                                 format!("スナップショット '{label}' を保存しました")
                             } else {
@@ -1774,14 +2156,25 @@ impl MieruTokView {
         };
         let state_dir = self.state_dir.clone();
         let sessions = self.session_first_turns.clone();
+        let live_report = self.report.clone();
+        let lang = self.lang;
         let (tx, rx) = async_channel::bounded::<Result<CompareReport, String>>(1);
         let _ = std::thread::Builder::new()
             .name("mierutok-compare".into())
             .spawn(move || {
-                let res = load_snapshot(&b, &state_dir).and_then(|sb| {
-                    load_snapshot(&a, &state_dir)
-                        .map(|sa| compare_snapshots_with_sessions(&sb, &sa, &sessions))
-                });
+                let res = if a == LIVE_AFTER_KEY {
+                    match live_report {
+                        Some(live) => load_snapshot(&b, &state_dir).map(|sb| {
+                            compare_snapshot_with_live(&sb, &live, &sessions, lang)
+                        }),
+                        None => Err("Live scan report is not ready yet".to_string()),
+                    }
+                } else {
+                    load_snapshot(&b, &state_dir).and_then(|sb| {
+                        load_snapshot(&a, &state_dir)
+                            .map(|sa| compare_snapshots_with_sessions(&sb, &sa, &sessions))
+                    })
+                };
                 let _ = tx.send_blocking(res);
             });
 
@@ -1892,6 +2285,10 @@ impl MieruTokView {
             .update(cx, |i, cx| i.set_placeholder(pal_ph, cx));
         self.persist_settings();
         self.rebuild_projected_report();
+        if self.after_snapshot.as_deref() == Some(LIVE_AFTER_KEY) && self.before_snapshot.is_some()
+        {
+            self.select_compare_pair(None, None, cx);
+        }
         cx.notify();
     }
 
@@ -1913,6 +2310,10 @@ impl MieruTokView {
         self.redact = !self.redact;
         self.persist_settings();
         self.rebuild_projected_report();
+        if self.after_snapshot.as_deref() == Some(LIVE_AFTER_KEY) && self.before_snapshot.is_some()
+        {
+            self.select_compare_pair(None, None, cx);
+        }
         cx.notify();
     }
 
@@ -2002,7 +2403,14 @@ impl MieruTokView {
                 true,
             ),
             ScanPhase::Idle | ScanPhase::Complete => match &self.report {
-                Some(r) => (format!("{}d • {}ms", r.days, r.total_elapsed_ms).into(), false),
+                Some(r) => {
+                    let win_str = if r.days == 0 {
+                        if is_ja { "全期間".to_string() } else { "All".to_string() }
+                    } else {
+                        format!("{}d", r.days)
+                    };
+                    (format!("{win_str} • {}ms", r.total_elapsed_ms).into(), false)
+                }
                 None => (
                     if is_ja {
                         "待機中".into()
@@ -2636,6 +3044,97 @@ impl MieruTokView {
             )
     }
 
+    fn render_config_change_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let is_ja = self.lang == Lang::Ja;
+        let files_preview = if self.changed_config_files.is_empty() {
+            String::new()
+        } else {
+            let head: Vec<&str> = self
+                .changed_config_files
+                .iter()
+                .take(3)
+                .map(|s| s.as_str())
+                .collect();
+            let extra = self.changed_config_files.len().saturating_sub(3);
+            if extra > 0 {
+                format!(" ({} +{})", head.join(", "), extra)
+            } else {
+                format!(" ({})", head.join(", "))
+            }
+        };
+        let msg = if is_ja {
+            format!("設定変更を検知しました{files_preview} — 再スキャンして最新の固定費を反映できます")
+        } else {
+            format!("Config changes detected{files_preview} — rescan to refresh fixed-cost data")
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(18.0))
+            .py(px(8.0))
+            .bg(t.warning_bg)
+            .border_b_1()
+            .border_color(t.warning)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.warning)
+                    .child(msg),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("btn-config-change-rescan")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(t.accent)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent_text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_modal_blocking() {
+                                    this.start_scan(cx);
+                                }
+                            }))
+                            .child(if is_ja { "今すぐ再スキャン" } else { "Rescan Now" }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-config-change-dismiss")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(t.card_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(11.0))
+                            .text_color(t.text_secondary)
+                            .hover(|s| s.bg(t.card_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_config_change_banner(cx);
+                            }))
+                            .child(if is_ja { "閉じる" } else { "Dismiss" }),
+                    ),
+            )
+    }
+
     fn render_update_banner(&self, info: &UpdateInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let is_ja = self.lang == Lang::Ja;
@@ -2719,7 +3218,20 @@ impl MieruTokView {
         let t = self.theme;
         let is_ja = self.lang == Lang::Ja;
         let home = dirs::home_dir();
-        let state_display = redact_path(&self.state_dir, home.as_deref(), self.redact);
+        let state_raw = redact_path(&self.state_dir, home.as_deref(), self.redact);
+        let state_display = if state_raw.chars().count() > 34 {
+            let tail: String = state_raw
+                .chars()
+                .rev()
+                .take(31)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("…{tail}")
+        } else {
+            state_raw
+        };
         let auto_label = if self.settings.auto_check_updates {
             if is_ja { "自動更新: ON" } else { "Auto-check: ON" }
         } else if is_ja {
@@ -2748,6 +3260,9 @@ impl MieruTokView {
             .border_color(t.border)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2759,7 +3274,7 @@ impl MieruTokView {
                     .child(state_display)
                     .child("•")
                     .child(if is_ja {
-                        "Ctrl+K コマンド • Ctrl+1..5 タブ • Ctrl+F 検索 • Ctrl+R 再スキャン"
+                        "Ctrl+K パレット • Ctrl+1..5 タブ • Ctrl+F 検索 • Ctrl+R 再スキャン"
                     } else {
                         "Ctrl+K Palette • Ctrl+1..5 Tabs • Ctrl+F Search • Ctrl+R Rescan"
                     }),
@@ -2890,6 +3405,9 @@ impl Render for MieruTokView {
             .text_color(t.text_primary)
             .font_family("Segoe UI")
             .child(self.render_header(cx))
+            .when(self.config_change_detected, |el| {
+                el.child(self.render_config_change_banner(cx))
+            })
             .when_some(self.available_update.clone(), |el, info| {
                 el.child(self.render_update_banner(&info, cx))
             })
@@ -2992,7 +3510,7 @@ fn pick_default_compare_pair(
     let has = |label: &str| snapshots.iter().any(|s| s.label == label);
     if let (Some(b), Some(a)) = (&prev_before, &prev_after)
         && has(b)
-        && has(a)
+        && (a == LIVE_AFTER_KEY || has(a))
     {
         return (prev_before, prev_after);
     }
@@ -3009,7 +3527,10 @@ fn pick_default_compare_pair(
         );
     }
     if let Some(first) = snapshots.first() {
-        return (Some(first.label.clone()), Some(first.label.clone()));
+        return (
+            Some(first.label.clone()),
+            Some(LIVE_AFTER_KEY.to_string()),
+        );
     }
     (None, None)
 }
@@ -3033,7 +3554,7 @@ fn input_placeholders(lang: Lang) -> (&'static str, &'static str, &'static str, 
 
 fn normalize_days(days: u32) -> u32 {
     match days {
-        7 | 14 | 30 => days,
+        0 | 7 | 14 | 30 => days,
         _ => 14,
     }
 }

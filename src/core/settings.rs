@@ -52,6 +52,8 @@ pub struct GuiSettings {
     pub active_tab: SavedTab,
     #[serde(default = "default_days")]
     pub days: u32,
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
 }
 
 impl Default for GuiSettings {
@@ -64,6 +66,7 @@ impl Default for GuiSettings {
             redact: true,
             active_tab: SavedTab::Overview,
             days: 14,
+            onboarding_dismissed: false,
         }
     }
 }
