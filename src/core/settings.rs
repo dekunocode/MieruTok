@@ -31,6 +31,7 @@ pub enum SavedTab {
     #[default]
     Overview,
     Audit,
+    DietSimulator,
     Profiler,
     PresetsCompare,
 }

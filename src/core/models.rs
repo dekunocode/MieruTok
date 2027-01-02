@@ -76,6 +76,10 @@ impl McpLoadMode {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixedCostItem {
     pub agent: AgentKind,
@@ -98,6 +102,10 @@ pub struct FixedCostItem {
     pub is_long_description: bool,
     #[serde(default)]
     pub description_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub eager_tool_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub lazy_tool_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +322,32 @@ pub struct ProfileReport {
     pub used_skills: BTreeSet<String>,
     pub parse_warnings: u64,
     pub elapsed_ms: u64,
+}
+
+impl ProfileReport {
+    /// Creates an empty placeholder `ProfileReport` used during Stage 1 of the
+    /// 2-stage streaming scan before background session profiling finishes.
+    pub fn empty(days: u32) -> Self {
+        Self {
+            days,
+            sessions_scanned: 0,
+            sessions_in_window: 0,
+            totals: TokenTotals::default(),
+            cache_hit_rate: 0.0,
+            first_turn_stats: FirstTurnStats::default(),
+            by_agent: Vec::new(),
+            by_model: Vec::new(),
+            by_day: Vec::new(),
+            by_tool: Vec::new(),
+            cache_expiries: Vec::new(),
+            total_recharged_tokens: 0,
+            worst_sessions: Vec::new(),
+            recent_sessions: Vec::new(),
+            used_skills: BTreeSet::new(),
+            parse_warnings: 0,
+            elapsed_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

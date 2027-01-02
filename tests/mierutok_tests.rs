@@ -1114,3 +1114,296 @@ mcps = ["fastsh"]
     assert!(ordered[4].1);
     assert!(ordered[5].1);
 }
+
+#[test]
+fn diet_simulator_computes_realtime_savings_grade_transition_and_reset() {
+    use mierutok::core::health::HealthGrade;
+    use mierutok::core::models::ProfileReport;
+    use mierutok::core::simulator::{DietSimulatorState, SimToggleKind, evaluate_simulation};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+
+    // Create heavy plugin + heavy standalone eager MCP + duplicate skills
+    write_text(
+        &gemini_dir.join("config/config.json"),
+        r#"{"plugins":{"heavy-plug":{"enabled":true},"core-plug":{"enabled":true}}}"#,
+    );
+    write_text(
+        &gemini_dir.join("config/plugins/heavy-plug/rules/BIG.md"),
+        &"Heavy plugin rule text.\n".repeat(1200),
+    );
+    write_text(
+        &gemini_dir.join("config/plugins/core-plug/rules/TINY.md"),
+        "Keep it light.\n",
+    );
+    write_text(
+        &gemini_dir.join("config/mcp_config.json"),
+        r#"{"mcpServers":{"heavy-mcp":{"command":"x","eager":true},"fastsh":{"command":"y"}}}"#,
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/heavy-mcp/tool1.json"),
+        &format!(r#"{{"name":"t1","schema":"{}"}}"#, "x".repeat(16_000)),
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/heavy-mcp/tool2.json"),
+        &format!(r#"{{"name":"t2","schema":"{}"}}"#, "y".repeat(8_000)),
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/fastsh/run.json"),
+        r#"{"name":"run","schema":"short"}"#,
+    );
+    // Duplicate skill in two locations
+    write_text(
+        &gemini_dir.join("config/skills/dup-skill/SKILL.md"),
+        "---\nname: dup-skill\ndescription: Duplicate skill A\n---\nBody\n",
+    );
+    write_text(
+        &root.join(".agents/skills/dup-skill/SKILL.md"),
+        "---\nname: dup-skill\ndescription: Duplicate skill B with extra text for bigger tokens\n---\nBody\n",
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: Some(root.join(".agents")),
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: None,
+        redact: false,
+        days: 14,
+    };
+
+    let audit = run_audit(&cfg);
+    // Verify MCP tool counts were populated for Audit row detail expansion
+    let heavy_mcp_item = audit
+        .items
+        .iter()
+        .find(|i| i.name == "heavy-mcp")
+        .expect("heavy-mcp should be audited");
+    assert_eq!(heavy_mcp_item.eager_tool_count, 2);
+    assert_eq!(heavy_mcp_item.lazy_tool_count, 0);
+
+    let profile = ProfileReport::empty(14);
+    let mut sim = DietSimulatorState::from_audit(&audit);
+
+    // Baseline: zero changes
+    let base_m = evaluate_simulation(&audit, &profile, &sim, Lang::Ja);
+    assert_eq!(base_m.delta_fixed_tokens, 0);
+    assert_eq!(base_m.saved_tokens, 0);
+    assert_eq!(base_m.modified_count, 0);
+    assert_eq!(base_m.current_health.grade, base_m.simulated_health.grade);
+
+    // Toggle OFF heavy-plug and heavy-mcp
+    assert!(sim.toggle("plugin:heavy-plug"));
+    assert!(sim.toggle("mcp:heavy-mcp"));
+
+    let after_m = evaluate_simulation(&audit, &profile, &sim, Lang::Ja);
+    assert!(after_m.delta_fixed_tokens < 0);
+    assert!(after_m.saved_tokens > 5_000);
+    assert!(after_m.delta_pct < -50.0);
+    assert!(after_m.monthly_jpy_delta < 0.0);
+    assert_eq!(after_m.modified_count, 2);
+    assert_eq!(after_m.applicable_modified_count, 2);
+    assert_eq!(after_m.what_if_only_modified_count, 0);
+    assert!(matches!(
+        after_m.simulated_health.grade,
+        HealthGrade::S | HealthGrade::A
+    ));
+
+    // Verify selected_plugins_and_mcps reflects only remaining ON items
+    let (sel_plugins, sel_mcps) = sim.selected_plugins_and_mcps();
+    assert_eq!(sel_plugins, vec!["core-plug".to_string()]);
+    assert_eq!(sel_mcps, vec!["fastsh".to_string()]);
+
+    // Also test disabling duplicate skills hypothetically (keeps lightest copy ON)
+    sim.disable_issues_hypothetically();
+    let dup_entries: Vec<_> = sim
+        .entries
+        .iter()
+        .filter(|e| e.kind == SimToggleKind::Skill && e.is_duplicate)
+        .collect();
+    assert_eq!(dup_entries.len(), 2);
+    assert_eq!(
+        dup_entries.iter().filter(|e| e.simulated_enabled).count(),
+        1
+    );
+    assert_eq!(sim.what_if_only_modified_count(), 1);
+
+    // rebuild_preserving_overrides keeps user toggles across report updates
+    let rebuilt = sim.rebuild_preserving_overrides(&audit);
+    assert_eq!(rebuilt.modified_count(), sim.modified_count());
+
+    // Reset restores exact current state
+    sim.reset();
+    let reset_m = evaluate_simulation(&audit, &profile, &sim, Lang::Ja);
+    assert_eq!(reset_m.delta_fixed_tokens, 0);
+    assert_eq!(reset_m.modified_count, 0);
+}
+
+#[test]
+fn custom_preset_save_and_simulated_apply_with_undo_backup_roundtrip() {
+    use mierutok::core::preset::{
+        apply_custom_selection, list_backups, load_presets, ordered_preset_names, restore_backup,
+        save_custom_preset,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let state_dir = root.join("state");
+
+    write_text(
+        &gemini_dir.join("config/config.json"),
+        r#"{"plugins":{"p-keep":{"enabled":true,"installProvenance":"test"},"p-drop":{"enabled":true}}}"#,
+    );
+    write_text(
+        &gemini_dir.join("config/mcp_config.json"),
+        r#"{"mcpServers":{"fastsh":{"command":"fastsh"},"heavy":{"command":"heavy","eager":true}}}"#,
+    );
+
+    // Validation rejects empty and built-in names
+    assert!(save_custom_preset(&state_dir, "   ", "desc", vec![], vec![]).is_err());
+    assert!(save_custom_preset(&state_dir, "minimal", "desc", vec![], vec![]).is_err());
+    assert!(save_custom_preset(&state_dir, "bad.name", "desc", vec![], vec![]).is_err());
+
+    // Save custom Japanese/ASCII preset
+    let updated = save_custom_preset(
+        &state_dir,
+        "my-slim-日常",
+        "Daily lean config",
+        vec!["p-keep".to_string()],
+        vec!["fastsh".to_string()],
+    )
+    .expect("custom preset save must succeed");
+    let ordered = ordered_preset_names(&updated);
+    assert!(
+        ordered
+            .iter()
+            .any(|(name, is_custom)| name == "my-slim-日常" && *is_custom)
+    );
+
+    // Reload from disk and verify built-ins are preserved alongside custom preset
+    let reloaded = load_presets(&state_dir).unwrap();
+    assert!(reloaded.presets.contains_key("minimal"));
+    assert!(reloaded.presets.contains_key("my-slim-日常"));
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir.clone()),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: Some(state_dir.clone()),
+        redact: false,
+        days: 14,
+    };
+
+    // Apply simulated diet selection directly -> creates backup + patches config/mcp losslessly
+    let res = apply_custom_selection(
+        &cfg,
+        &state_dir,
+        "diet-simulator",
+        "From simulator",
+        vec!["p-keep".to_string()],
+        vec!["fastsh".to_string()],
+        false,
+    )
+    .expect("apply_custom_selection must succeed");
+    assert_eq!(res.applied_changes, 2);
+    assert!(res.initial_backup_created);
+    let bname = res.backup_name.expect("timestamped backup must exist");
+    assert!(list_backups(&state_dir).contains(&bname));
+
+    // Verify p-drop disabled while p-keep provenance preserved, and heavy MCP stashed
+    let cfg_json = fs::read_to_string(gemini_dir.join("config/config.json")).unwrap();
+    assert!(cfg_json.contains("\"installProvenance\": \"test\""));
+    assert!(cfg_json.contains("\"enabled\": false"));
+    let mcp_json = fs::read_to_string(gemini_dir.join("config/mcp_config.json")).unwrap();
+    assert!(mcp_json.contains("fastsh"));
+    assert!(!mcp_json.contains("heavy"));
+
+    // 1-click Undo restores original config & MCPs
+    restore_backup(&cfg, &state_dir, Some(&bname)).expect("undo restore must succeed");
+    let mcp_restored = fs::read_to_string(gemini_dir.join("config/mcp_config.json")).unwrap();
+    assert!(mcp_restored.contains("heavy"));
+}
+
+#[test]
+fn streaming_two_stage_scan_transitions_and_merges_profile() {
+    use mierutok::core::profile::run_profile_with_progress;
+    use mierutok::core::settings::{GuiSettings, SavedTab, load_gui_settings, save_gui_settings};
+    use mierutok::core::simulator::ScanPhase;
+    use mierutok::core::{build_audit_only_report, merge_profile_into_report};
+
+    // 1. State machine transitions
+    let p = ScanPhase::Idle;
+    assert!(!p.is_scanning());
+    let p = p.transition_start();
+    assert_eq!(p, ScanPhase::ScanningAudit);
+    assert!(p.is_scanning());
+    let p = p.transition_audit_ready();
+    assert_eq!(p, ScanPhase::ScanningProfile { scanned: 0, total: 0 });
+    assert!(p.is_profiling());
+    let p = p.transition_profile_progress(3, 10);
+    assert_eq!(p, ScanPhase::ScanningProfile { scanned: 3, total: 10 });
+    let p = p.transition_complete();
+    assert_eq!(p, ScanPhase::Complete);
+    assert!(!p.is_scanning());
+
+    // 2. Stage 1 audit-only -> Stage 2 profile with progress -> merge
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let claude_dir = root.join(".claude");
+    write_text(&gemini_dir.join("GEMINI.md"), &"Rule line.\n".repeat(120));
+    write_text(
+        &claude_dir.join("projects/p1/s1.jsonl"),
+        r#"{"type":"assistant","timestamp":"2026-12-24T10:00:00Z","message":{"model":"claude-sonnet-4","usage":{"input_tokens":12000,"cache_read_input_tokens":0,"output_tokens":300}}}
+{"type":"assistant","timestamp":"2026-12-24T10:01:00Z","message":{"model":"claude-sonnet-4","usage":{"input_tokens":1000,"cache_read_input_tokens":11000,"output_tokens":200}}}
+"#,
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: Some(claude_dir),
+        state_dir: Some(root.join("state")),
+        redact: false,
+        days: 14,
+    };
+
+    let mut stage1 = build_audit_only_report(&cfg, Lang::Ja);
+    assert_eq!(stage1.audit.active_items, 1);
+    assert_eq!(stage1.profile.sessions_scanned, 0);
+    assert_eq!(stage1.profile.totals.turns, 0);
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+    let mut progress_events = Vec::new();
+    let prof = run_profile_with_progress(&cfg, now, |prog| progress_events.push(prog));
+    assert!(!progress_events.is_empty());
+    assert_eq!(progress_events.last().unwrap().scanned, 1);
+    assert_eq!(progress_events.last().unwrap().total, 1);
+
+    merge_profile_into_report(&mut stage1, prof, 42, Lang::Ja);
+    assert_eq!(stage1.audit.active_items, 1);
+    assert_eq!(stage1.profile.sessions_in_window, 1);
+    assert_eq!(stage1.profile.totals.turns, 2);
+    assert_eq!(stage1.total_elapsed_ms, 42);
+
+    // 3. SavedTab::DietSimulator persistence round-trip
+    let state_dir = root.join("state");
+    let s = GuiSettings {
+        active_tab: SavedTab::DietSimulator,
+        ..GuiSettings::default()
+    };
+    save_gui_settings(&state_dir, &s).unwrap();
+    let loaded = load_gui_settings(&state_dir);
+    assert_eq!(loaded.active_tab, SavedTab::DietSimulator);
+}

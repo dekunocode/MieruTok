@@ -7,11 +7,12 @@ pub mod preset;
 pub mod profile;
 pub mod redact;
 pub mod settings;
+pub mod simulator;
 pub mod snapshot;
 pub mod tokenizer;
 
 use crate::core::audit::run_audit;
-use crate::core::models::{CombinedReport, Lang};
+use crate::core::models::{CombinedReport, Lang, ProfileReport};
 use crate::core::prescribe::generate_prescriptions;
 use crate::core::profile::run_profile;
 use crate::core::redact::{redact_path, redact_text};
@@ -86,6 +87,38 @@ pub fn legacy_fallback_dir(state_dir: &std::path::Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Runs only the fast fixed-cost Audit scan (Stage 1 of 2-stage streaming scan)
+/// paired with an empty placeholder `ProfileReport`.
+pub fn build_audit_only_report(cfg: &ScanConfig, lang: Lang) -> CombinedReport {
+    let start = Instant::now();
+    let audit = run_audit(cfg);
+    let profile = ProfileReport::empty(cfg.days);
+    let prescriptions = generate_prescriptions(&audit, &profile, lang);
+    CombinedReport {
+        generated_at: Utc::now(),
+        days: cfg.days,
+        redacted: cfg.redact,
+        audit,
+        profile,
+        prescriptions,
+        total_elapsed_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+/// Merges a completed background `ProfileReport` (Stage 2) into a Stage 1 `CombinedReport`
+/// and refreshes prescriptions without re-running Audit.
+pub fn merge_profile_into_report(
+    raw: &mut CombinedReport,
+    profile: ProfileReport,
+    total_elapsed_ms: u64,
+    lang: Lang,
+) {
+    raw.profile = profile;
+    raw.total_elapsed_ms = total_elapsed_ms;
+    raw.generated_at = Utc::now();
+    raw.prescriptions = generate_prescriptions(&raw.audit, &raw.profile, lang);
 }
 
 /// Runs audit + profile + diet prescriptions and bundles them into a CombinedReport.

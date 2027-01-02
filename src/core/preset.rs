@@ -191,6 +191,60 @@ pub fn load_presets(state_dir: &Path) -> Result<PresetsFile, String> {
         .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
 }
 
+pub fn save_custom_preset(
+    state_dir: &Path,
+    name: &str,
+    description: &str,
+    mut plugins: Vec<String>,
+    mut mcps: Vec<String>,
+) -> Result<PresetsFile, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("Preset name cannot be empty".to_string());
+    }
+    if BUILTIN_PRESET_ORDER.contains(&clean_name) {
+        return Err(format!(
+            "Cannot overwrite built-in preset '{clean_name}'. Choose a custom name."
+        ));
+    }
+    if clean_name.chars().any(|c| c.is_control() || matches!(c, '.' | '[' | ']' | '"' | '\'')) {
+        return Err(
+            "Preset name cannot contain quotes, brackets, dots, or control characters".to_string(),
+        );
+    }
+
+    plugins.sort();
+    plugins.dedup();
+    mcps.sort();
+    mcps.dedup();
+
+    let mut presets = load_presets(state_dir)?;
+    presets.presets.insert(
+        clean_name.to_string(),
+        PresetDef {
+            description: if description.trim().is_empty() {
+                format!(
+                    "Custom diet preset ({} plugins, {} MCPs)",
+                    plugins.len(),
+                    mcps.len()
+                )
+            } else {
+                description.trim().to_string()
+            },
+            enable_all: false,
+            plugins,
+            mcps,
+        },
+    );
+
+    fs::create_dir_all(state_dir).map_err(|e| format!("Failed to create state dir: {e}"))?;
+    let path = presets_file_path(state_dir);
+    let content = toml::to_string_pretty(&presets)
+        .map_err(|e| format!("Failed to serialize presets.toml: {e}"))?;
+    atomic_write(&path, content.as_bytes())?;
+    Ok(presets)
+}
+
 pub fn plan_preset(
     config: &ScanConfig,
     state_dir: &Path,
@@ -201,6 +255,32 @@ pub fn plan_preset(
         .presets
         .get(preset_name)
         .ok_or_else(|| format!("Unknown preset '{preset_name}'"))?;
+    plan_preset_def(config, state_dir, preset_name, def)
+}
+
+pub fn plan_custom_selection(
+    config: &ScanConfig,
+    state_dir: &Path,
+    name: &str,
+    description: &str,
+    plugins: Vec<String>,
+    mcps: Vec<String>,
+) -> Result<PresetPlan, String> {
+    let def = PresetDef {
+        description: description.to_string(),
+        enable_all: false,
+        plugins,
+        mcps,
+    };
+    plan_preset_def(config, state_dir, name, &def)
+}
+
+pub fn plan_preset_def(
+    config: &ScanConfig,
+    state_dir: &Path,
+    preset_name: &str,
+    def: &PresetDef,
+) -> Result<PresetPlan, String> {
 
     let gemini_cfg = config
         .gemini_dir
@@ -352,9 +432,32 @@ pub fn apply_preset(
     dry_run: bool,
 ) -> Result<PresetApplyResult, String> {
     let plan = plan_preset(config, state_dir, preset_name)?;
+    apply_preset_plan(config, state_dir, plan, dry_run)
+}
+
+pub fn apply_custom_selection(
+    config: &ScanConfig,
+    state_dir: &Path,
+    name: &str,
+    description: &str,
+    plugins: Vec<String>,
+    mcps: Vec<String>,
+    dry_run: bool,
+) -> Result<PresetApplyResult, String> {
+    let plan = plan_custom_selection(config, state_dir, name, description, plugins, mcps)?;
+    apply_preset_plan(config, state_dir, plan, dry_run)
+}
+
+fn apply_preset_plan(
+    config: &ScanConfig,
+    state_dir: &Path,
+    plan: PresetPlan,
+    dry_run: bool,
+) -> Result<PresetApplyResult, String> {
+    let preset_name = plan.preset_name.clone();
     if dry_run || plan.changes.is_empty() {
         return Ok(PresetApplyResult {
-            preset_name: preset_name.to_string(),
+            preset_name,
             dry_run,
             applied_changes: 0,
             backup_name: None,
@@ -467,7 +570,7 @@ pub fn apply_preset(
 
     let applied_changes = plan.changes.len();
     Ok(PresetApplyResult {
-        preset_name: preset_name.to_string(),
+        preset_name,
         dry_run: false,
         applied_changes,
         backup_name: Some(backup_name),

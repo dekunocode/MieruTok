@@ -386,6 +386,8 @@ fn scan_antigravity(
                     is_duplicate: false,
                     is_long_description: false,
                     description_tokens: 0,
+                    eager_tool_count: 0,
+                    lazy_tool_count: 0,
                 });
             }
         }
@@ -635,6 +637,8 @@ fn scan_antigravity_mcp_dir(
             is_duplicate: false,
             is_long_description: false,
             description_tokens: 0,
+            eager_tool_count,
+            lazy_tool_count,
         });
     }
 }
@@ -918,6 +922,8 @@ fn scan_skills_dir(
                     is_duplicate: false,
                     is_long_description,
                     description_tokens,
+                    eager_tool_count: 0,
+                    lazy_tool_count: 0,
                 });
             }
             Err(e) => warnings.push(redact_text(
@@ -1050,6 +1056,8 @@ fn scan_mcp_json_config(
                 is_duplicate: false,
                 is_long_description: false,
                 description_tokens: 0,
+                eager_tool_count: 0,
+                lazy_tool_count: 0,
             });
         }
     }
@@ -1099,6 +1107,8 @@ fn scan_codex_mcp_toml(
                 is_duplicate: false,
                 is_long_description: false,
                 description_tokens: 0,
+                eager_tool_count: 0,
+                lazy_tool_count: 0,
             });
             buf.clear();
             *enabled = true;
@@ -1162,6 +1172,8 @@ fn push_full_file_item(
                 is_duplicate: false,
                 is_long_description: false,
                 description_tokens: 0,
+                eager_tool_count: 0,
+                lazy_tool_count: 0,
             });
         }
         Err(e) => warnings.push(redact_text(

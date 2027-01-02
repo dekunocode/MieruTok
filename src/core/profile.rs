@@ -308,15 +308,26 @@ impl ProfileAggregator {
     }
 }
 
+/// Progress snapshot emitted periodically during session log profiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileProgress {
+    pub scanned: usize,
+    pub total: usize,
+}
+
 pub fn run_profile(config: &ScanConfig) -> ProfileReport {
     run_profile_at(config, Utc::now())
 }
 
-fn scan_sessions(
+fn scan_sessions<F>(
     config: &ScanConfig,
     cutoff: Option<DateTime<Utc>>,
     first_turn_only: bool,
-) -> (ProfileAggregator, Vec<SessionSummary>, usize) {
+    mut on_progress: F,
+) -> (ProfileAggregator, Vec<SessionSummary>, usize)
+where
+    F: FnMut(ProfileProgress),
+{
     let mtime_cutoff = cutoff.map(|c| {
         let secs = (c - Duration::days(2)).timestamp().max(0) as u64;
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
@@ -324,62 +335,72 @@ fn scan_sessions(
 
     let mut agg = ProfileAggregator::default();
     let mut sessions = Vec::new();
-    let mut sessions_scanned = 0usize;
     let mut seen_ids = HashSet::new();
 
-    // 1. Antigravity & Orca transcripts
-    let agy_files = discover_antigravity_transcripts(config);
-    for (session_id, path) in agy_files {
-        if !seen_ids.insert(format!("agy:{session_id}")) {
+    enum CandidateKind {
+        Antigravity,
+        Codex,
+        Claude,
+    }
+    let mut candidates: Vec<(CandidateKind, String, PathBuf)> = Vec::new();
+
+    for (session_id, path) in discover_antigravity_transcripts(config) {
+        if !seen_ids.insert(format!("agy:{session_id}")) || is_file_older_than(&path, mtime_cutoff) {
             continue;
         }
-        if is_file_older_than(&path, mtime_cutoff) {
+        candidates.push((CandidateKind::Antigravity, session_id, path));
+    }
+    for (session_id, path) in discover_codex_sessions(config) {
+        if !seen_ids.insert(format!("codex:{session_id}")) || is_file_older_than(&path, mtime_cutoff)
+        {
             continue;
         }
-        sessions_scanned += 1;
-        if let Some(summary) = parse_antigravity_session(
-            &session_id,
-            &path,
-            config,
-            cutoff,
-            first_turn_only,
-            &mut agg,
-        ) {
-            sessions.push(summary);
+        candidates.push((CandidateKind::Codex, session_id, path));
+    }
+    for (session_id, path) in discover_claude_sessions(config) {
+        if !seen_ids.insert(format!("claude:{session_id}"))
+            || is_file_older_than(&path, mtime_cutoff)
+        {
+            continue;
         }
+        candidates.push((CandidateKind::Claude, session_id, path));
     }
 
-    // 2. Codex sessions
-    let codex_files = discover_codex_sessions(config);
-    for (session_id, path) in codex_files {
-        if !seen_ids.insert(format!("codex:{session_id}")) {
-            continue;
-        }
-        if is_file_older_than(&path, mtime_cutoff) {
-            continue;
-        }
-        sessions_scanned += 1;
-        if let Some(summary) =
-            parse_codex_session(&session_id, &path, config, cutoff, first_turn_only, &mut agg)
-        {
-            sessions.push(summary);
-        }
-    }
+    let total = candidates.len();
+    on_progress(ProfileProgress { scanned: 0, total });
 
-    // 3. Claude Code sessions
-    let claude_files = discover_claude_sessions(config);
-    for (session_id, path) in claude_files {
-        if !seen_ids.insert(format!("claude:{session_id}")) {
-            continue;
-        }
-        if is_file_older_than(&path, mtime_cutoff) {
-            continue;
-        }
+    let mut sessions_scanned = 0usize;
+    for (kind, session_id, path) in candidates {
         sessions_scanned += 1;
-        if let Some(summary) =
-            parse_claude_session(&session_id, &path, config, cutoff, first_turn_only, &mut agg)
-        {
-            sessions.push(summary);
+        let summary = match kind {
+            CandidateKind::Antigravity => parse_antigravity_session(
+                &session_id,
+                &path,
+                config,
+                cutoff,
+                first_turn_only,
+                &mut agg,
+            ),
+            CandidateKind::Codex => {
+                parse_codex_session(&session_id, &path, config, cutoff, first_turn_only, &mut agg)
+            }
+            CandidateKind::Claude => parse_claude_session(
+                &session_id,
+                &path,
+                config,
+                cutoff,
+                first_turn_only,
+                &mut agg,
+            ),
+        };
+        if let Some(s) = summary {
+            sessions.push(s);
+        }
+        if sessions_scanned == total || sessions_scanned.is_multiple_of(8) {
+            on_progress(ProfileProgress {
+                scanned: sessions_scanned,
+                total,
+            });
         }
     }
 
@@ -389,7 +410,7 @@ fn scan_sessions(
 /// Collects `(started_at, first_turn_input_tokens)` across all available local sessions
 /// for timestamp-boundary Before/After snapshot comparison.
 pub fn collect_session_first_turns(config: &ScanConfig) -> Vec<(DateTime<Utc>, u64)> {
-    let (_, sessions, _) = scan_sessions(config, None, true);
+    let (_, sessions, _) = scan_sessions(config, None, true, |_| {});
     sessions
         .into_iter()
         .filter_map(|s| Some((s.started_at?, s.first_turn_input_tokens?)))
@@ -397,6 +418,17 @@ pub fn collect_session_first_turns(config: &ScanConfig) -> Vec<(DateTime<Utc>, u
 }
 
 pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport {
+    run_profile_with_progress(config, now, |_| {})
+}
+
+pub fn run_profile_with_progress<F>(
+    config: &ScanConfig,
+    now: DateTime<Utc>,
+    on_progress: F,
+) -> ProfileReport
+where
+    F: FnMut(ProfileProgress),
+{
     let start = Instant::now();
     let cutoff = if config.days > 0 {
         Some(now - Duration::days(i64::from(config.days)))
@@ -404,7 +436,8 @@ pub fn run_profile_at(config: &ScanConfig, now: DateTime<Utc>) -> ProfileReport 
         None
     };
 
-    let (mut agg, mut sessions, sessions_scanned) = scan_sessions(config, cutoff, false);
+    let (mut agg, mut sessions, sessions_scanned) =
+        scan_sessions(config, cutoff, false, on_progress);
     let sessions_in_window = sessions.len();
 
     let mut all_first_turns: Vec<u64> = Vec::new();

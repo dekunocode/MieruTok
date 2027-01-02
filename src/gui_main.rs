@@ -8,6 +8,9 @@ use gui::view::MieruTokView;
 
 fn main() {
     application().run(move |cx: &mut App| {
+        gui::search_input::register_key_bindings(cx);
+        gui::view::register_key_bindings(cx);
+
         let window_bounds = WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(1240.0), px(840.0)),

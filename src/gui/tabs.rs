@@ -1,12 +1,13 @@
 use crate::gui::theme::Theme;
-use crate::gui::view::MieruTokView;
-use gpui::{Context, FontWeight, Hsla, SharedString, div, prelude::*, px};
+use crate::gui::view::{DEFAULT_AUDIT_PAGE_SIZE, MieruTokView};
+use gpui::{Context, FontWeight, Hsla, MouseButton, SharedString, div, prelude::*, px};
 use mierutok::core::health::{HealthGrade, evaluate_health};
 use mierutok::core::models::{
     AgentKind, CostCategory, FirstTurnCompare, GroupCostSummary, Lang, MetricDelta, Severity,
 };
 use mierutok::core::prescribe::fmt_num;
 use mierutok::core::preset::ordered_preset_names;
+use mierutok::core::simulator::{ScanPhase, SimFilter, SimToggleKind, evaluate_simulation};
 use mierutok::render::terminal::{fmt_compact_k, fmt_signed};
 
 // ============================================================================
@@ -31,7 +32,7 @@ pub fn render_overview(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
         .flex_col()
         .gap(px(16.0))
         // Row 0: Fixed-Cost X-Ray Health Bar
-        .child(render_health_xray_card(t, &health, view.lang))
+        .child(render_health_xray_card(t, &health, view.lang, cx))
         // Optional Warnings Banner (audit.warnings + profile.parse_warnings)
         .when(has_warnings, |el| {
             el.child(render_warnings_banner(
@@ -78,13 +79,31 @@ pub fn render_overview(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
                     } else {
                         "Cache Hit Rate"
                     },
-                    format!("{:.1}%", prof.cache_hit_rate),
-                    format!(
-                        "{}d • {} sessions / {} turns",
-                        prof.days,
-                        prof.sessions_in_window,
-                        fmt_num(prof.totals.turns)
-                    ),
+                    if view.scan_phase.is_profiling() && prof.totals.turns == 0 {
+                        if is_ja { "解析中...".to_string() } else { "Profiling...".to_string() }
+                    } else {
+                        format!("{:.1}%", prof.cache_hit_rate)
+                    },
+                    if let ScanPhase::ScanningProfile { scanned, total } = view.scan_phase {
+                        if total > 0 {
+                            if is_ja {
+                                format!("バックグラウンド解析中 {scanned}/{total}...")
+                            } else {
+                                format!("Profiling sessions {scanned}/{total}...")
+                            }
+                        } else if is_ja {
+                            "セッションログを非同期解析中...".to_string()
+                        } else {
+                            "Profiling session logs...".to_string()
+                        }
+                    } else {
+                        format!(
+                            "{}d • {} sessions / {} turns",
+                            prof.days,
+                            prof.sessions_in_window,
+                            fmt_num(prof.totals.turns)
+                        )
+                    },
                     t.success,
                 ))
                 .child(kpi_card(
@@ -404,6 +423,7 @@ fn render_health_xray_card(
     t: Theme,
     health: &mierutok::core::health::HealthSummary,
     lang: Lang,
+    cx: &mut Context<MieruTokView>,
 ) -> impl IntoElement {
     let is_ja = lang == Lang::Ja;
     let (grade_fg, grade_bg) = match health.grade {
@@ -564,7 +584,31 @@ fn render_health_xray_card(
                                             ),
                                             grade_fg,
                                             grade_bg,
-                                        )),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("btn-xray-open-sim")
+                                                .flex_shrink_0()
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(px(999.0))
+                                                .bg(t.accent_soft)
+                                                .border_1()
+                                                .border_color(t.accent_border)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.accent)
+                                                .hover(|s| s.bg(t.card_hover))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.jump_to_diet_simulator(cx);
+                                                }))
+                                                .child(if is_ja {
+                                                    "ダイエット試算 →"
+                                                } else {
+                                                    "Diet Simulator →"
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1037,12 +1081,13 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
     let is_ja = view.lang == Lang::Ja;
     let report = view.report.as_ref().expect("report checked by caller");
     let audit = &report.audit;
-    let query = view.search_input.read(cx).text().trim().to_ascii_lowercase();
+    let query = view.search_input.read(cx).text().trim().to_lowercase();
 
-    let filtered: Vec<_> = audit
+    let filtered: Vec<(usize, &mierutok::core::models::FixedCostItem)> = audit
         .items
         .iter()
-        .filter(|item| {
+        .enumerate()
+        .filter(|(_, item)| {
             if !view.show_disabled && !item.enabled {
                 return false;
             }
@@ -1060,9 +1105,9 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                 return false;
             }
             if !query.is_empty() {
-                let hit = item.name.to_ascii_lowercase().contains(&query)
-                    || item.group.to_ascii_lowercase().contains(&query)
-                    || item.path.to_ascii_lowercase().contains(&query);
+                let hit = item.name.to_lowercase().contains(&query)
+                    || item.group.to_lowercase().contains(&query)
+                    || item.path.to_lowercase().contains(&query);
                 if !hit {
                     return false;
                 }
@@ -1071,11 +1116,33 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
         })
         .collect();
 
+    let total_matched = filtered.len();
+    let visible_count = total_matched.min(view.audit_visible_limit.max(DEFAULT_AUDIT_PAGE_SIZE));
+    let hidden_count = total_matched.saturating_sub(visible_count);
+
     let filtered_tok: u64 = filtered
         .iter()
-        .filter(|i| i.enabled)
-        .map(|i| i.estimated_tokens)
+        .filter(|(_, i)| i.enabled)
+        .map(|(_, i)| i.estimated_tokens)
         .sum();
+
+    let count_summary = if hidden_count > 0 {
+        if is_ja {
+            format!(
+                "表示 {visible_count}/{total_matched} 件 • ~{} tok",
+                fmt_num(filtered_tok)
+            )
+        } else {
+            format!(
+                "Showing {visible_count}/{total_matched} • ~{} tok",
+                fmt_num(filtered_tok)
+            )
+        }
+    } else if is_ja {
+        format!("{total_matched} 件 • ~{} tok", fmt_num(filtered_tok))
+    } else {
+        format!("{total_matched} items • ~{} tok", fmt_num(filtered_tok))
+    };
 
     div()
         .flex_1()
@@ -1116,6 +1183,7 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                             view.issues_only,
                             cx.listener(|this, _, _, cx| {
                                 this.issues_only = !this.issues_only;
+                                this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
                                 cx.notify();
                             }),
                         ))
@@ -1130,20 +1198,41 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                             view.show_disabled,
                             cx.listener(|this, _, _, cx| {
                                 this.show_disabled = !this.show_disabled;
+                                this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
                                 cx.notify();
                             }),
                         ))
+                        .child(
+                            div()
+                                .id("btn-audit-to-sim")
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(t.accent_border)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.accent)
+                                .hover(|s| s.bg(t.card_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_to_diet_simulator(cx);
+                                }))
+                                .child(if is_ja {
+                                    "ダイエット試算 →"
+                                } else {
+                                    "Diet Sim →"
+                                }),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .text_right()
                                 .text_size(px(12.0))
                                 .text_color(t.text_muted)
-                                .child(format!(
-                                    "{} items • ~{} tok",
-                                    filtered.len(),
-                                    fmt_num(filtered_tok)
-                                )),
+                                .child(count_summary),
                         ),
                 )
                 .child(
@@ -1151,71 +1240,89 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(if is_ja { "エージェント:" } else { "Agent:" }),
+                                )
+                                .child(agent_filter_btn(t, None, "All", view.filter_agent, cx))
+                                .child(agent_filter_btn(
+                                    t,
+                                    Some(AgentKind::Antigravity),
+                                    "Antigravity",
+                                    view.filter_agent,
+                                    cx,
+                                ))
+                                .child(agent_filter_btn(
+                                    t,
+                                    Some(AgentKind::Codex),
+                                    "Codex",
+                                    view.filter_agent,
+                                    cx,
+                                ))
+                                .child(agent_filter_btn(
+                                    t,
+                                    Some(AgentKind::ClaudeCode),
+                                    "Claude Code",
+                                    view.filter_agent,
+                                    cx,
+                                ))
+                                .child(div().w(px(12.0)))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text_muted)
+                                        .child(if is_ja { "カテゴリ:" } else { "Category:" }),
+                                )
+                                .child(cat_filter_btn(t, None, "All", view.filter_category, cx))
+                                .child(cat_filter_btn(
+                                    t,
+                                    Some(CostCategory::Rule),
+                                    "Rules",
+                                    view.filter_category,
+                                    cx,
+                                ))
+                                .child(cat_filter_btn(
+                                    t,
+                                    Some(CostCategory::Skill),
+                                    if is_ja { "スキル" } else { "Skill" },
+                                    view.filter_category,
+                                    cx,
+                                ))
+                                .child(cat_filter_btn(
+                                    t,
+                                    Some(CostCategory::Plugin),
+                                    if is_ja { "プラグイン" } else { "Plugin" },
+                                    view.filter_category,
+                                    cx,
+                                ))
+                                .child(cat_filter_btn(
+                                    t,
+                                    Some(CostCategory::Mcp),
+                                    "MCP",
+                                    view.filter_category,
+                                    cx,
+                                )),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(t.text_muted)
-                                .child(if is_ja { "エージェント:" } else { "Agent:" }),
-                        )
-                        .child(agent_filter_btn(t, None, "All", view.filter_agent, cx))
-                        .child(agent_filter_btn(
-                            t,
-                            Some(AgentKind::Antigravity),
-                            "Antigravity",
-                            view.filter_agent,
-                            cx,
-                        ))
-                        .child(agent_filter_btn(
-                            t,
-                            Some(AgentKind::Codex),
-                            "Codex",
-                            view.filter_agent,
-                            cx,
-                        ))
-                        .child(agent_filter_btn(
-                            t,
-                            Some(AgentKind::ClaudeCode),
-                            "Claude Code",
-                            view.filter_agent,
-                            cx,
-                        ))
-                        .child(div().w(px(14.0)))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(t.text_muted)
-                                .child(if is_ja { "カテゴリ:" } else { "Category:" }),
-                        )
-                        .child(cat_filter_btn(t, None, "All", view.filter_category, cx))
-                        .child(cat_filter_btn(
-                            t,
-                            Some(CostCategory::Rule),
-                            "Rules",
-                            view.filter_category,
-                            cx,
-                        ))
-                        .child(cat_filter_btn(
-                            t,
-                            Some(CostCategory::Skill),
-                            if is_ja { "スキル" } else { "Skill" },
-                            view.filter_category,
-                            cx,
-                        ))
-                        .child(cat_filter_btn(
-                            t,
-                            Some(CostCategory::Plugin),
-                            if is_ja { "プラグイン" } else { "Plugin" },
-                            view.filter_category,
-                            cx,
-                        ))
-                        .child(cat_filter_btn(
-                            t,
-                            Some(CostCategory::Mcp),
-                            "MCP",
-                            view.filter_category,
-                            cx,
-                        )),
+                                .child(if is_ja {
+                                    "行クリックで詳細展開・ファイル即開き"
+                                } else {
+                                    "Click a row to expand details & open file"
+                                }),
+                        ),
                 ),
         )
         // Table Container
@@ -1238,20 +1345,21 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_muted)
-                        .child(div().w(px(95.0)).flex_shrink_0().child("Agent"))
-                        .child(div().w(px(130.0)).flex_shrink_0().child("Category / Tags"))
+                        .child(div().w(px(18.0)).flex_shrink_0())
+                        .child(div().w(px(90.0)).flex_shrink_0().child("Agent"))
+                        .child(div().w(px(136.0)).flex_shrink_0().child("Category / Tags"))
                         .child(div().w(px(210.0)).flex_shrink_0().child("Name"))
                         .child(div().flex_1().min_w_0().child("Path"))
                         .child(
                             div()
-                                .w(px(95.0))
+                                .w(px(92.0))
                                 .flex_shrink_0()
                                 .text_right()
                                 .child("Fixed Tok"),
                         )
                         .child(
                             div()
-                                .w(px(95.0))
+                                .w(px(92.0))
                                 .flex_shrink_0()
                                 .text_right()
                                 .child("Lazy Pot."),
@@ -1266,125 +1374,1547 @@ pub fn render_audit(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> impl
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .children(filtered.into_iter().take(200).map(|item| {
+                        .children(filtered.into_iter().take(visible_count).map(|(orig_idx, item)| {
                             let row_dim = !item.enabled;
+                            let row_key = format!(
+                                "{}:{:?}:{}:{}",
+                                item.agent.display_name(),
+                                item.category,
+                                item.name,
+                                orig_idx
+                            );
+                            let is_expanded =
+                                view.expanded_audit_key.as_deref() == Some(row_key.as_str());
+                            let toggle_key = row_key.clone();
+
+                            // Find matching duplicate skill group if this item is marked duplicate
+                            let dup_group = if item.is_duplicate {
+                                audit.duplicate_skills.iter().find(|g| {
+                                    g.agent == item.agent
+                                        && g.name.eq_ignore_ascii_case(&item.name)
+                                })
+                            } else {
+                                None
+                            };
+
+                            let chars_per_tok = if item.estimated_tokens > 0 {
+                                item.chars as f64 / item.estimated_tokens as f64
+                            } else {
+                                0.0
+                            };
+                            let total_tools = item.eager_tool_count + item.lazy_tool_count;
+                            let item_path_copy = item.path.clone();
+
+                            div()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(5.0))
+                                .border_b_1()
+                                .border_color(if is_expanded {
+                                    t.accent_border
+                                } else {
+                                    t.border_subtle
+                                })
+                                .bg(if is_expanded {
+                                    t.card_elevated
+                                } else {
+                                    t.card_bg
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("audit-row-{orig_idx}")))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .py(px(6.0))
+                                        .px(px(4.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(t.card_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_audit_row(toggle_key.clone(), cx);
+                                        }))
+                                        .text_size(px(12.0))
+                                        .child(
+                                            div()
+                                                .w(px(18.0))
+                                                .flex_shrink_0()
+                                                .text_center()
+                                                .text_size(px(11.0))
+                                                .text_color(if is_expanded {
+                                                    t.accent
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .child(if is_expanded { "▾" } else { "▸" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(90.0))
+                                                .flex_shrink_0()
+                                                .text_color(if row_dim {
+                                                    t.text_muted
+                                                } else {
+                                                    t.text_secondary
+                                                })
+                                                .child(item.agent.display_name()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(136.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .child(pill_badge(
+                                                    item.category.label(view.lang).to_string(),
+                                                    t.text_secondary,
+                                                    t.card_elevated,
+                                                ))
+                                                .when_some(item.mcp_mode, |el, mode| {
+                                                    el.child(pill_badge(
+                                                        mode.label().to_string(),
+                                                        t.accent,
+                                                        t.accent_soft,
+                                                    ))
+                                                })
+                                                .when(item.is_duplicate, |el| {
+                                                    el.child(pill_badge(
+                                                        "DUP".to_string(),
+                                                        t.danger,
+                                                        t.danger_bg,
+                                                    ))
+                                                })
+                                                .when(item.is_long_description, |el| {
+                                                    el.child(pill_badge(
+                                                        format!("DESC {}t", item.description_tokens),
+                                                        t.warning,
+                                                        t.warning_bg,
+                                                    ))
+                                                })
+                                                .when(!item.enabled, |el| {
+                                                    el.child(pill_badge(
+                                                        "OFF".to_string(),
+                                                        t.text_muted,
+                                                        t.track_bg,
+                                                    ))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(210.0))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if row_dim {
+                                                    t.text_muted
+                                                } else {
+                                                    t.text_primary
+                                                })
+                                                .child(truncate_chars(&item.name, 28)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .child(item.path.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(92.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if row_dim {
+                                                    t.text_muted
+                                                } else {
+                                                    t.text_primary
+                                                })
+                                                .child(format!(
+                                                    "{} tok",
+                                                    fmt_num(item.estimated_tokens)
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(92.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_color(if item.lazy_potential_tokens > 0 {
+                                                    t.warning
+                                                } else {
+                                                    t.text_muted
+                                                })
+                                                .child(if item.lazy_potential_tokens > 0 {
+                                                    format!(
+                                                        "+{} tok",
+                                                        fmt_num(item.lazy_potential_tokens)
+                                                    )
+                                                } else {
+                                                    "-".to_string()
+                                                }),
+                                        ),
+                                )
+                                .when(is_expanded, |el| {
+                                    let dup_entries: Vec<String> = dup_group
+                                        .map(|g| {
+                                            g.entries
+                                                .iter()
+                                                .map(|e| {
+                                                    format!(
+                                                        "{} ({} tok) — {}",
+                                                        e.group,
+                                                        fmt_num(e.estimated_tokens),
+                                                        e.path
+                                                    )
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let dup_wasted =
+                                        dup_group.map(|g| g.wasted_tokens).unwrap_or(0);
+                                    let desc_savable =
+                                        (item.description_tokens as f64 * 0.70).round() as u64;
+                                    let desc_after =
+                                        item.description_tokens.saturating_sub(desc_savable);
+
+                                    el.child(
+                                        div()
+                                            .mx(px(10.0))
+                                            .mb(px(8.0))
+                                            .p(px(12.0))
+                                            .rounded(px(7.0))
+                                            .bg(t.card_bg)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            // Full Path + Action Buttons
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(t.text_muted)
+                                                                    .child(if is_ja {
+                                                                        "フルパス"
+                                                                    } else {
+                                                                        "Full Path"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(t.text_primary)
+                                                                    .child(item.path.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .flex_shrink_0()
+                                                            .child(rx_action_btn(
+                                                                t,
+                                                                SharedString::from(format!(
+                                                                    "audit-open-file-{orig_idx}"
+                                                                )),
+                                                                if is_ja {
+                                                                    "ファイルを開く".to_string()
+                                                                } else {
+                                                                    "Open File".to_string()
+                                                                },
+                                                                true,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.open_audit_item_path(
+                                                                        orig_idx, false, cx,
+                                                                    );
+                                                                }),
+                                                            ))
+                                                            .child(rx_action_btn(
+                                                                t,
+                                                                SharedString::from(format!(
+                                                                    "audit-open-dir-{orig_idx}"
+                                                                )),
+                                                                if is_ja {
+                                                                    "フォルダを開く".to_string()
+                                                                } else {
+                                                                    "Open Folder".to_string()
+                                                                },
+                                                                false,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.open_audit_item_path(
+                                                                        orig_idx, true, cx,
+                                                                    );
+                                                                }),
+                                                            ))
+                                                            .child(rx_action_btn(
+                                                                t,
+                                                                SharedString::from(format!(
+                                                                    "audit-copy-path-{orig_idx}"
+                                                                )),
+                                                                if is_ja {
+                                                                    "パスをコピー".to_string()
+                                                                } else {
+                                                                    "Copy Path".to_string()
+                                                                },
+                                                                false,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.copy_path_to_clipboard(
+                                                                        item_path_copy.clone(),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )),
+                                                    ),
+                                            )
+                                            // Metadata & Token Estimation Basis
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(14.0))
+                                                    .text_size(px(11.5))
+                                                    .child(stat_inline(
+                                                        t,
+                                                        if is_ja { "グループ:" } else { "Group:" },
+                                                        item.group.clone(),
+                                                        t.text_primary,
+                                                    ))
+                                                    .child(stat_inline(
+                                                        t,
+                                                        if is_ja { "状態:" } else { "State:" },
+                                                        if item.enabled {
+                                                            if is_ja { "有効 (ON)" } else { "Enabled" }
+                                                        } else if is_ja {
+                                                            "無効/退避 (OFF)"
+                                                        } else {
+                                                            "Disabled"
+                                                        }
+                                                        .to_string(),
+                                                        if item.enabled {
+                                                            t.success
+                                                        } else {
+                                                            t.text_muted
+                                                        },
+                                                    ))
+                                                    .child(stat_inline(
+                                                        t,
+                                                        if is_ja { "算出根拠:" } else { "Estimate:" },
+                                                        format!(
+                                                            "{} chars → {} tok ({:.1} ch/tok)",
+                                                            fmt_num(item.chars),
+                                                            fmt_num(item.estimated_tokens),
+                                                            chars_per_tok
+                                                        ),
+                                                        t.accent,
+                                                    ))
+                                                    .when(item.lazy_potential_tokens > 0, |row| {
+                                                        row.child(stat_inline(
+                                                            t,
+                                                            if is_ja {
+                                                                "Lazy 展開候補:"
+                                                            } else {
+                                                                "Lazy Potential:"
+                                                            },
+                                                            format!(
+                                                                "{} chars → +{} tok",
+                                                                fmt_num(item.lazy_potential_chars),
+                                                                fmt_num(item.lazy_potential_tokens)
+                                                            ),
+                                                            t.warning,
+                                                        ))
+                                                    })
+                                                    .when(total_tools > 0, |row| {
+                                                        row.child(stat_inline(
+                                                            t,
+                                                            if is_ja {
+                                                                "MCP ツール内訳:"
+                                                            } else {
+                                                                "MCP Tools:"
+                                                            },
+                                                            format!(
+                                                                "Eager {} / Lazy {} (計 {})",
+                                                                item.eager_tool_count,
+                                                                item.lazy_tool_count,
+                                                                total_tools
+                                                            ),
+                                                            t.purple,
+                                                        ))
+                                                    }),
+                                            )
+                                            // Duplicate Skill Diagnostics
+                                            .when(!dup_entries.is_empty(), |box_el| {
+                                                box_el.child(
+                                                    div()
+                                                        .p(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.danger_bg)
+                                                        .border_1()
+                                                        .border_color(t.danger)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(3.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(t.danger)
+                                                                .child(if is_ja {
+                                                                    format!(
+                                                                        "重複スキル検出: 複数パスに同名登録（無駄コスト ~{} tok/ターン）",
+                                                                        fmt_num(dup_wasted)
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Duplicate skill registered in multiple locations (~{} wasted tok/turn)",
+                                                                        fmt_num(dup_wasted)
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .children(dup_entries.into_iter().map(
+                                                            |line| {
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(t.text_secondary)
+                                                                    .child(format!("• {line}"))
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            // Long Description Trim Preview
+                                            .when(item.is_long_description, |box_el| {
+                                                box_el.child(
+                                                    div()
+                                                        .p(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.warning_bg)
+                                                        .border_1()
+                                                        .border_color(t.warning)
+                                                        .text_size(px(11.5))
+                                                        .text_color(t.warning)
+                                                        .child(if is_ja {
+                                                            format!(
+                                                                "長文 description ({} tok): 1〜2行の簡潔な要約にスリム化すると ~{} tok → ~{} tok（約 -{} tok/ターン削減見込）",
+                                                                fmt_num(item.description_tokens),
+                                                                fmt_num(item.description_tokens),
+                                                                fmt_num(desc_after),
+                                                                fmt_num(desc_savable)
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Long description ({} tok): trimming to 1-2 lines can reduce ~{} → ~{} tok (~-{} tok/turn)",
+                                                                fmt_num(item.description_tokens),
+                                                                fmt_num(item.description_tokens),
+                                                                fmt_num(desc_after),
+                                                                fmt_num(desc_savable)
+                                                            )
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                })
+                        }))
+                        // Pagination / Show All bar so zero items are silently truncated
+                        .when(hidden_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .mt(px(8.0))
+                                    .p(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.card_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(t.text_secondary)
+                                            .child(if is_ja {
+                                                format!(
+                                                    "全 {total_matched} 件中 {visible_count} 件を表示中（残り {hidden_count} 件）"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Showing {visible_count} of {total_matched} items ({hidden_count} more)"
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(rx_action_btn(
+                                                t,
+                                                SharedString::from("btn-audit-load-more"),
+                                                if is_ja {
+                                                    format!("+{DEFAULT_AUDIT_PAGE_SIZE} 件表示")
+                                                } else {
+                                                    format!("Show +{DEFAULT_AUDIT_PAGE_SIZE}")
+                                                },
+                                                false,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.show_more_audit_rows(
+                                                        total_matched,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(rx_action_btn(
+                                                t,
+                                                SharedString::from("btn-audit-show-all"),
+                                                if is_ja {
+                                                    format!("全 {total_matched} 件を表示")
+                                                } else {
+                                                    format!("Show All ({total_matched})")
+                                                },
+                                                true,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.show_more_audit_rows(
+                                                        total_matched,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
+                                    ),
+                            )
+                        }),
+                ),
+        )
+}
+
+// ============================================================================
+// Tab 3: Interactive Diet Simulator
+// ============================================================================
+pub fn render_diet_simulator(
+    view: &MieruTokView,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    let t = view.theme;
+    let is_ja = view.lang == Lang::Ja;
+    let report = view.report.as_ref().expect("report checked by caller");
+    let sim = &view.diet_sim;
+    let metrics = evaluate_simulation(&report.audit, &report.profile, sim, view.lang);
+
+    let (before_fg, before_bg) = grade_colors(t, metrics.current_health.grade);
+    let (after_fg, after_bg) = grade_colors(t, metrics.simulated_health.grade);
+
+    let delta_color = if metrics.delta_fixed_tokens < 0 {
+        t.success
+    } else if metrics.delta_fixed_tokens > 0 {
+        t.warning
+    } else {
+        t.text_muted
+    };
+
+    let bar_max = metrics
+        .current_fixed_tokens
+        .max(metrics.simulated_fixed_tokens)
+        .max(1) as f32;
+
+    let filtered_entries: Vec<&mierutok::core::simulator::SimEntry> = sim
+        .entries
+        .iter()
+        .filter(|e| match view.sim_filter {
+            SimFilter::All => true,
+            SimFilter::Plugins => e.kind == SimToggleKind::Plugin,
+            SimFilter::Mcps => e.kind == SimToggleKind::Mcp,
+            SimFilter::Issues => e.is_duplicate || e.is_long_description,
+            SimFilter::Modified => e.is_modified(),
+        })
+        .collect();
+
+    let plugin_count = sim
+        .entries
+        .iter()
+        .filter(|e| e.kind == SimToggleKind::Plugin)
+        .count();
+    let mcp_count = sim
+        .entries
+        .iter()
+        .filter(|e| e.kind == SimToggleKind::Mcp)
+        .count();
+    let issue_count = sim
+        .entries
+        .iter()
+        .filter(|e| e.is_duplicate || e.is_long_description)
+        .count();
+
+    let monthly_delta_label = if metrics.monthly_jpy_delta.abs() < 0.5 {
+        if is_ja {
+            "変動なし".to_string()
+        } else {
+            "No change".to_string()
+        }
+    } else if metrics.monthly_jpy_delta < 0.0 {
+        format!(
+            "-${:.2} / 約 -¥{}/月",
+            metrics.monthly_usd_delta.abs(),
+            fmt_num(metrics.monthly_jpy_delta.abs().round() as u64)
+        )
+    } else {
+        format!(
+            "+${:.2} / 約 +¥{}/月",
+            metrics.monthly_usd_delta,
+            fmt_num(metrics.monthly_jpy_delta.round() as u64)
+        )
+    };
+
+    let has_applicable = metrics.applicable_modified_count > 0;
+    let has_any_mod = metrics.modified_count > 0;
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        // Row 1: Live Simulation Gauge & Health Bar Card
+        .child(
+            card(t)
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(14.0))
+                        // Left: Grade transition badge + Headline
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(grade_tile(
+                                    metrics.current_health.grade,
+                                    before_fg,
+                                    before_bg,
+                                    view.lang,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(delta_color)
+                                        .child("→"),
+                                )
+                                .child(grade_tile(
+                                    metrics.simulated_health.grade,
+                                    after_fg,
+                                    after_bg,
+                                    view.lang,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(section_title(
+                                            t,
+                                            if is_ja {
+                                                "インタラクティブ・ダイエットシミュレーター"
+                                            } else {
+                                                "Interactive Diet Simulator"
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(t.text_secondary)
+                                                .child(if has_any_mod {
+                                                    if is_ja {
+                                                        format!(
+                                                            "{} 件の仮変更をリアルタイム試算中（適用対象: {} 件 / 試算のみ: {} 件）",
+                                                            metrics.modified_count,
+                                                            metrics.applicable_modified_count,
+                                                            metrics.what_if_only_modified_count
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Simulating {} changes live ({} applicable / {} what-if only)",
+                                                            metrics.modified_count,
+                                                            metrics.applicable_modified_count,
+                                                            metrics.what_if_only_modified_count
+                                                        )
+                                                    }
+                                                } else if is_ja {
+                                                    "下のチェックボックスでプラグイン・MCP・重複スキルを仮 ON/OFF すると固定費と健全度が即座に変化します".to_string()
+                                                } else {
+                                                    "Toggle plugins, MCP servers, or duplicate skills below to preview real-time fixed-cost & health changes".to_string()
+                                                }),
+                                        ),
+                                ),
+                        )
+                        // Right: Live Numeric Callout Tiles
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(if metrics.delta_fixed_tokens < 0 {
+                                            t.success_bg
+                                        } else if metrics.delta_fixed_tokens > 0 {
+                                            t.warning_bg
+                                        } else {
+                                            t.card_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if metrics.delta_fixed_tokens < 0 {
+                                            t.success
+                                        } else if metrics.delta_fixed_tokens > 0 {
+                                            t.warning
+                                        } else {
+                                            t.border_subtle
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
+                                                .child(if is_ja {
+                                                    "毎ターン削減 / 増減"
+                                                } else {
+                                                    "Per-Turn Delta"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(delta_color)
+                                                .child(format!(
+                                                    "{} tok ({:+.1}%)",
+                                                    fmt_signed(metrics.delta_fixed_tokens),
+                                                    metrics.delta_pct
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_secondary)
+                                                .child(format!(
+                                                    "{} → {} tok",
+                                                    fmt_num(metrics.current_fixed_tokens),
+                                                    fmt_num(metrics.simulated_fixed_tokens)
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.card_elevated)
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(t.text_muted)
+                                                .child(if is_ja {
+                                                    "月間コスト目安の変化"
+                                                } else {
+                                                    "Est. Monthly Cost"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.text_primary)
+                                                .child(format!(
+                                                    "¥{} → ¥{}",
+                                                    fmt_num(
+                                                        metrics
+                                                            .current_health
+                                                            .cost
+                                                            .monthly_jpy
+                                                            .round()
+                                                            as u64
+                                                    ),
+                                                    fmt_num(
+                                                        metrics
+                                                            .simulated_health
+                                                            .cost
+                                                            .monthly_jpy
+                                                            .round()
+                                                            as u64
+                                                    )
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(delta_color)
+                                                .child(monthly_delta_label),
+                                        ),
+                                ),
+                        ),
+                )
+                // Visual Before vs After Proportional Stacked Gauge
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(render_sim_stacked_bar(
+                            t,
+                            if is_ja { "現在" } else { "Current" },
+                            &metrics.current_health.segments,
+                            metrics.current_fixed_tokens,
+                            0,
+                            bar_max,
+                        ))
+                        .child(render_sim_stacked_bar(
+                            t,
+                            if is_ja { "試算後" } else { "Simulated" },
+                            &metrics.simulated_health.segments,
+                            metrics.simulated_fixed_tokens,
+                            metrics.saved_tokens,
+                            bar_max,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .pt(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .child(legend_dot(t.accent, "Rules"))
+                                        .child(legend_dot(
+                                            t.purple,
+                                            if is_ja { "スキル" } else { "Skills" },
+                                        ))
+                                        .child(legend_dot(t.warning, "Eager MCP"))
+                                        .child(legend_dot(
+                                            t.success,
+                                            if is_ja { "Lazy カタログ" } else { "Lazy Catalog" },
+                                        ))
+                                        .when(metrics.saved_tokens > 0, |row| {
+                                            row.child(legend_dot(
+                                                t.success_bg,
+                                                if is_ja { "削減分" } else { "Saved" },
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(t.text_muted)
+                                        .child(metrics.simulated_health.cost_basis_note.clone()),
+                                ),
+                        ),
+                ),
+        )
+        // Row 2: Filters, Quick Presets, Save Custom Preset & Apply Now
+        .child(
+            card(t)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(sim_filter_btn(
+                                    t,
+                                    SimFilter::All,
+                                    format!(
+                                        "{} ({})",
+                                        if is_ja { "すべて" } else { "All" },
+                                        sim.entries.len()
+                                    ),
+                                    view.sim_filter,
+                                    cx,
+                                ))
+                                .child(sim_filter_btn(
+                                    t,
+                                    SimFilter::Plugins,
+                                    format!(
+                                        "{} ({plugin_count})",
+                                        if is_ja { "プラグイン" } else { "Plugins" }
+                                    ),
+                                    view.sim_filter,
+                                    cx,
+                                ))
+                                .child(sim_filter_btn(
+                                    t,
+                                    SimFilter::Mcps,
+                                    format!("MCP ({mcp_count})"),
+                                    view.sim_filter,
+                                    cx,
+                                ))
+                                .child(sim_filter_btn(
+                                    t,
+                                    SimFilter::Issues,
+                                    format!(
+                                        "{} ({issue_count})",
+                                        if is_ja { "重複・長文" } else { "Issues" }
+                                    ),
+                                    view.sim_filter,
+                                    cx,
+                                ))
+                                .child(sim_filter_btn(
+                                    t,
+                                    SimFilter::Modified,
+                                    format!(
+                                        "{} ({})",
+                                        if is_ja { "変更済み" } else { "Modified" },
+                                        metrics.modified_count
+                                    ),
+                                    view.sim_filter,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(rx_action_btn(
+                                    t,
+                                    SharedString::from("btn-sim-minimal"),
+                                    if is_ja {
+                                        "minimal を仮試算".to_string()
+                                    } else {
+                                        "Try 'minimal'".to_string()
+                                    },
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_sim_preset_preview("minimal", cx);
+                                    }),
+                                ))
+                                .child(rx_action_btn(
+                                    t,
+                                    SharedString::from("btn-sim-disable-issues"),
+                                    if is_ja {
+                                        "重複・長文を仮OFF".to_string()
+                                    } else {
+                                        "Mock-Disable Issues".to_string()
+                                    },
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.disable_sim_issues(cx);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .id("btn-sim-reset")
+                                        .flex_shrink_0()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(if has_any_mod {
+                                            t.danger_bg
+                                        } else {
+                                            t.card_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if has_any_mod {
+                                            t.danger
+                                        } else {
+                                            t.border
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if has_any_mod {
+                                            t.danger
+                                        } else {
+                                            t.text_muted
+                                        })
+                                        .when(has_any_mod, |el| {
+                                            el.cursor_pointer().on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    this.reset_sim(cx);
+                                                },
+                                            ))
+                                        })
+                                        .child(if is_ja { "リセット" } else { "Reset" }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(10.0))
+                        .pt(px(8.0))
+                        .border_t_1()
+                        .border_color(t.border_subtle)
+                        .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .py(px(6.0))
-                                .px(px(4.0))
-                                .rounded(px(4.0))
-                                .border_b_1()
-                                .border_color(t.border_subtle)
-                                .hover(|s| s.bg(t.card_elevated))
+                                .child(div().w(px(260.0)).child(view.preset_name_input.clone()))
+                                .child(action_btn(
+                                    t,
+                                    "btn-sim-save-preset",
+                                    if is_ja {
+                                        "この構成をカスタムプリセット保存"
+                                    } else {
+                                        "Save as Custom Preset"
+                                    },
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.save_sim_as_custom_preset(cx);
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-sim-apply-now")
+                                .flex_shrink_0()
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(if has_applicable {
+                                    t.accent
+                                } else {
+                                    t.track_bg
+                                })
                                 .text_size(px(12.0))
-                                .child(
-                                    div()
-                                        .w(px(95.0))
-                                        .flex_shrink_0()
-                                        .text_color(if row_dim {
-                                            t.text_muted
-                                        } else {
-                                            t.text_secondary
-                                        })
-                                        .child(item.agent.display_name()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(130.0))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .child(pill_badge(
-                                            item.category.label(view.lang).to_string(),
-                                            t.text_secondary,
-                                            t.card_elevated,
-                                        ))
-                                        .when_some(item.mcp_mode, |el, mode| {
-                                            el.child(pill_badge(
-                                                mode.label().to_string(),
-                                                t.accent,
-                                                t.accent_soft,
-                                            ))
-                                        })
-                                        .when(item.is_duplicate, |el| {
-                                            el.child(pill_badge(
-                                                "DUP".to_string(),
-                                                t.danger,
-                                                t.danger_bg,
-                                            ))
-                                        })
-                                        .when(item.is_long_description, |el| {
-                                            el.child(pill_badge(
-                                                format!("DESC {}t", item.description_tokens),
-                                                t.warning,
-                                                t.warning_bg,
-                                            ))
-                                        })
-                                        .when(!item.enabled, |el| {
-                                            el.child(pill_badge(
-                                                "OFF".to_string(),
-                                                t.text_muted,
-                                                t.track_bg,
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(210.0))
-                                        .flex_shrink_0()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if row_dim {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
-                                        })
-                                        .child(truncate_chars(&item.name, 26)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.0))
-                                        .text_color(t.text_muted)
-                                        .child(truncate_chars(&item.path, 58)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(95.0))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if row_dim {
-                                            t.text_muted
-                                        } else {
-                                            t.text_primary
-                                        })
-                                        .child(format!("{} tok", fmt_num(item.estimated_tokens))),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(95.0))
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .text_color(if item.lazy_potential_tokens > 0 {
-                                            t.warning
-                                        } else {
-                                            t.text_muted
-                                        })
-                                        .child(if item.lazy_potential_tokens > 0 {
-                                            format!("+{} tok", fmt_num(item.lazy_potential_tokens))
-                                        } else {
-                                            "-".to_string()
-                                        }),
-                                )
-                        })),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if has_applicable {
+                                    t.accent_text
+                                } else {
+                                    t.text_muted
+                                })
+                                .when(has_applicable, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_apply_sim_confirm(cx);
+                                    }))
+                                })
+                                .child(if is_ja {
+                                    format!(
+                                        "今すぐ適用（自動バックアップ＋Undo） [{}件]",
+                                        metrics.applicable_modified_count
+                                    )
+                                } else {
+                                    format!(
+                                        "Apply Now (Auto-Backup + Undo) [{}]",
+                                        metrics.applicable_modified_count
+                                    )
+                                }),
+                        ),
                 ),
         )
+        // Row 3: Interactive Toggle List
+        .child(
+            card(t)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(6.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(if is_ja {
+                            "項目をクリックして仮 ON / 仮 OFF を切り替え（プラグイン・MCP はそのまま保存/適用可能）"
+                        } else {
+                            "Click any item to toggle ON / OFF hypothetically (Plugins & MCPs can be saved or applied directly)"
+                        })
+                        .child(format!("{} items", filtered_entries.len())),
+                )
+                .child(
+                    div()
+                        .id("diet-sim-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .children(if filtered_entries.is_empty() {
+                            vec![
+                                div()
+                                    .p(px(16.0))
+                                    .text_center()
+                                    .text_size(px(12.5))
+                                    .text_color(t.text_muted)
+                                    .child(if is_ja {
+                                        "該当する項目がありません"
+                                    } else {
+                                        "No matching items"
+                                    })
+                                    .into_any_element(),
+                            ]
+                        } else {
+                            filtered_entries
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, entry)| {
+                                    let key_owned = entry.key.clone();
+                                    let path_opt = entry.path.clone();
+                                    let is_mod = entry.is_modified();
+                                    let delta = entry.fixed_delta();
+
+                                    div()
+                                        .id(SharedString::from(format!("sim-row-{idx}")))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_mod {
+                                            if delta <= 0 {
+                                                t.success_bg
+                                            } else {
+                                                t.warning_bg
+                                            }
+                                        } else {
+                                            t.card_elevated
+                                        })
+                                        .border_1()
+                                        .border_color(if is_mod {
+                                            if delta <= 0 { t.success } else { t.warning }
+                                        } else {
+                                            t.border_subtle
+                                        })
+                                        .hover(|s| s.bg(t.card_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_sim_entry(key_owned.clone(), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                // Checkbox indicator
+                                                .child(
+                                                    div()
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(4.0))
+                                                        .bg(if entry.simulated_enabled {
+                                                            t.accent
+                                                        } else {
+                                                            t.input_bg
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if entry.simulated_enabled {
+                                                            t.accent
+                                                        } else {
+                                                            t.border
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.accent_text)
+                                                        .child(if entry.simulated_enabled {
+                                                            "✓"
+                                                        } else {
+                                                            ""
+                                                        }),
+                                                )
+                                                .child(pill_badge(
+                                                    entry.kind.label(view.lang).to_string(),
+                                                    t.text_secondary,
+                                                    t.card_bg,
+                                                ))
+                                                .child(pill_badge(
+                                                    if entry.applicable {
+                                                        if is_ja { "適用可" } else { "Apply" }
+                                                    } else if is_ja {
+                                                        "試算のみ"
+                                                    } else {
+                                                        "What-if"
+                                                    }
+                                                    .to_string(),
+                                                    if entry.applicable {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_muted
+                                                    },
+                                                    if entry.applicable {
+                                                        t.accent_soft
+                                                    } else {
+                                                        t.track_bg
+                                                    },
+                                                ))
+                                                .when(is_mod, |el| {
+                                                    el.child(pill_badge(
+                                                        if entry.simulated_enabled {
+                                                            "OFF → ON"
+                                                        } else {
+                                                            "ON → OFF"
+                                                        }
+                                                        .to_string(),
+                                                        if entry.simulated_enabled {
+                                                            t.warning
+                                                        } else {
+                                                            t.success
+                                                        },
+                                                        t.card_bg,
+                                                    ))
+                                                })
+                                                .when(entry.is_duplicate, |el| {
+                                                    el.child(pill_badge(
+                                                        "DUP".to_string(),
+                                                        t.danger,
+                                                        t.danger_bg,
+                                                    ))
+                                                })
+                                                .when(entry.is_long_description, |el| {
+                                                    el.child(pill_badge(
+                                                        "LONG".to_string(),
+                                                        t.warning,
+                                                        t.warning_bg,
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if entry.simulated_enabled {
+                                                                    t.text_primary
+                                                                } else {
+                                                                    t.text_muted
+                                                                })
+                                                                .child(if entry.item_count > 1 {
+                                                                    format!(
+                                                                        "{} ({} items)",
+                                                                        entry.name, entry.item_count
+                                                                    )
+                                                                } else {
+                                                                    entry.name.clone()
+                                                                }),
+                                                        )
+                                                        .when_some(entry.path.clone(), |col, p| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(t.text_muted)
+                                                                    .child(truncate_chars(&p, 72)),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .items_end()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(if is_mod {
+                                                                    if delta <= 0 {
+                                                                        t.success
+                                                                    } else {
+                                                                        t.warning
+                                                                    }
+                                                                } else if entry.simulated_enabled {
+                                                                    t.text_primary
+                                                                } else {
+                                                                    t.text_muted
+                                                                })
+                                                                .child(if is_mod {
+                                                                    format!("{} tok", fmt_signed(delta))
+                                                                } else {
+                                                                    format!(
+                                                                        "{} tok",
+                                                                        fmt_num(entry.fixed_tokens)
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .when(
+                                                            entry.lazy_potential_tokens > 0,
+                                                            |col| {
+                                                                col.child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(t.text_muted)
+                                                                        .child(format!(
+                                                                            "Lazy +{} tok",
+                                                                            fmt_num(
+                                                                                entry
+                                                                                    .lazy_potential_tokens
+                                                                            )
+                                                                        )),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .when_some(path_opt, |row, p| {
+                                                    row.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "sim-open-{idx}"
+                                                            )))
+                                                            .px(px(7.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(t.card_bg)
+                                                            .border_1()
+                                                            .border_color(t.border)
+                                                            .text_size(px(10.5))
+                                                            .text_color(t.text_secondary)
+                                                            .hover(|s| s.bg(t.card_hover))
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.open_target_folder(&p, cx);
+                                                                },
+                                                            ))
+                                                            .child(if is_ja {
+                                                                "開く"
+                                                            } else {
+                                                                "Open"
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                ),
+        )
+}
+
+fn grade_colors(t: Theme, grade: HealthGrade) -> (Hsla, Hsla) {
+    match grade {
+        HealthGrade::S => (t.success, t.success_bg),
+        HealthGrade::A => (t.accent, t.accent_soft),
+        HealthGrade::B | HealthGrade::C => (t.warning, t.warning_bg),
+        HealthGrade::D => (t.danger, t.danger_bg),
+    }
+}
+
+fn grade_tile(grade: HealthGrade, fg: Hsla, bg: Hsla, lang: Lang) -> impl IntoElement {
+    div()
+        .w(px(46.0))
+        .h(px(46.0))
+        .flex_shrink_0()
+        .rounded(px(9.0))
+        .bg(bg)
+        .border_1()
+        .border_color(fg)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(19.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(fg)
+                .child(grade.as_str()),
+        )
+        .child(
+            div()
+                .text_size(px(8.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child(grade.label(lang)),
+        )
+}
+
+fn render_sim_stacked_bar(
+    t: Theme,
+    label: &'static str,
+    seg: &mierutok::core::health::FixedCostSegments,
+    total_tok: u64,
+    saved_tok: u64,
+    max_tok: f32,
+) -> impl IntoElement {
+    let segs: [(u64, Hsla); 5] = [
+        (seg.rules_tokens, t.accent),
+        (seg.skills_tokens, t.purple),
+        (seg.eager_mcp_tokens, t.warning),
+        (seg.lazy_catalog_tokens, t.success),
+        (seg.other_tokens, t.text_muted),
+    ];
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w(px(64.0))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h(px(16.0))
+                .rounded(px(5.0))
+                .bg(t.track_bg)
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .children(segs.into_iter().filter(|(tok, _)| *tok > 0).map(|(tok, col)| {
+                    let frac = (tok as f32 / max_tok).clamp(0.0, 1.0);
+                    div().h_full().w(gpui::relative(frac)).bg(col)
+                }))
+                .when(saved_tok > 0, |bar| {
+                    let frac = (saved_tok as f32 / max_tok).clamp(0.0, 1.0);
+                    bar.child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(frac))
+                            .bg(t.success_bg)
+                            .border_l_1()
+                            .border_color(t.success),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w(px(150.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if saved_tok > 0 {
+                    t.success
+                } else {
+                    t.text_primary
+                })
+                .child(if saved_tok > 0 {
+                    format!("{} tok (-{})", fmt_num(total_tok), fmt_num(saved_tok))
+                } else {
+                    format!("{} tok", fmt_num(total_tok))
+                }),
+        )
+}
+
+fn sim_filter_btn(
+    t: Theme,
+    target: SimFilter,
+    label: String,
+    current: SimFilter,
+    cx: &mut Context<MieruTokView>,
+) -> impl IntoElement {
+    filter_pill(
+        t,
+        SharedString::from(format!("sim-flt-{target:?}")),
+        label,
+        current == target,
+        cx.listener(move |this, _, _, cx| {
+            this.sim_filter = target;
+            cx.notify();
+        }),
+    )
 }
 
 // ============================================================================
@@ -1428,6 +2958,42 @@ pub fn render_profiler(view: &MieruTokView, cx: &mut Context<MieruTokView>) -> i
         .flex()
         .flex_col()
         .gap(px(14.0))
+        // Streaming Stage 2 progress banner (non-blocking while Audit is already live)
+        .when(view.scan_phase.is_profiling(), |el| {
+            let progress_text = match view.scan_phase {
+                ScanPhase::ScanningProfile { scanned, total } if total > 0 => {
+                    if is_ja {
+                        format!(
+                            "セッションログをバックグラウンド解析中 ({scanned}/{total}) — 完了次第グラフと集計が自動反映されます"
+                        )
+                    } else {
+                        format!(
+                            "Profiling session logs in background ({scanned}/{total}) — charts will populate automatically when done"
+                        )
+                    }
+                }
+                _ => {
+                    if is_ja {
+                        "セッションログをバックグラウンド解析中 — 概要・固定費監査・ダイエット試算は先に操作できます".to_string()
+                    } else {
+                        "Profiling session logs in background — Overview, Audit, and Diet Simulator are already interactive".to_string()
+                    }
+                }
+            };
+            el.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent_border)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.accent)
+                    .child(progress_text),
+            )
+        })
         // Window Selector + Totals
         .child(
             card(t)
@@ -3071,6 +4637,7 @@ fn agent_filter_btn(
         current == target,
         cx.listener(move |this, _, _, cx| {
             this.filter_agent = target;
+            this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
             cx.notify();
         }),
     )
@@ -3090,6 +4657,7 @@ fn cat_filter_btn(
         current == target,
         cx.listener(move |this, _, _, cx| {
             this.filter_category = target;
+            this.audit_visible_limit = DEFAULT_AUDIT_PAGE_SIZE;
             cx.notify();
         }),
     )
