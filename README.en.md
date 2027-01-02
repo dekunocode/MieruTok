@@ -7,7 +7,7 @@ A local-only token & fixed-cost diagnostic CLI (`mierutok`) and native **Rust + 
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-Rust%20%2B%20GPUI%200.3.0-orange?style=flat-square)
-![Version](https://img.shields.io/badge/Version-v0.2.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v0.3.0-2ea44f?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 ---
@@ -18,36 +18,49 @@ A local-only token & fixed-cost diagnostic CLI (`mierutok`) and native **Rust + 
 
 - **Dual Binaries, Shared Core (`mierutok` CLI + `mierutok-gui` Desktop App)**
   - `mierutok.exe`: Fast CLI with terminal summaries, JSON output, self-contained HTML reports, snapshot comparison, and safe preset switching.
-  - `mierutok-gui.exe`: Native Windows desktop dashboard built with **Rust + GPUI 0.3.0** featuring 4 tabs (**Overview**, **Context Audit**, **Session Profiler**, **Presets & Compare**), JA/EN toggle, Dark/Light themes, async scanning, and HTML export.
+  - `mierutok-gui.exe`: Native Windows desktop dashboard built with **Rust + GPUI 0.3.0** featuring 5 tabs (**Overview**, **Audit**, **Diet Simulator**, **Profiler**, **Presets & Compare**), JA/EN toggle, Dark/Light themes, **2-stage streaming scan** (instant fixed-cost audit followed by async session log profiling), **Japanese IME-ready search & `Ctrl+K` Command Palette**, first-run **3-second onboarding guide**, and **config-change auto-detection banner**.
+- **Fixed-Cost X-Ray Health Bar & Diagnostic Card Export (Overview)**
+  - At-a-glance 200k context occupancy bar, health grade (S–D), category breakdown (Rules / Skills / Eager MCP / Lazy Catalog), immediate estimated savings, and monthly fixed-cost estimate.
+  - One-click prescription actions jump straight to filtered Audit rows, Diet Simulator, or Presets.
+  - Export redaction-aware **X-Ray Diagnostic Cards (PNG image / Markdown clipboard copy)** for safe sharing in docs, blogs, or team chats.
 - **Per-Turn Fixed-Cost X-Ray (Context Audit)**
   - Measures character counts and estimated tokens across Rules (`GEMINI.md` / `AGENTS.md` / `CLAUDE.md`), Skills (`SKILL.md`), Plugins, and **Eager vs. Lazy MCP** schemas.
   - Automatically flags **duplicate skills** registered in multiple roots and **verbose skill descriptions (>120 tokens)**.
+  - Supports **sortable columns**, smooth **virtualized list rendering**, and **expandable rows with direct file opening**.
+- **Interactive Diet Simulator & 1-Click Undo (Diet Simulator)**
+  - Toggle plugins, MCP servers, and duplicate/verbose skills hypothetically to preview real-time per-turn token savings, grade changes, and monthly cost impact before touching any config file.
+  - Save the simulated setup as a custom preset or apply immediately with automatic backup and **1-click Undo**.
 - **Real Session Log Profiler (Session Profiler)**
   - Streams local JSONL session logs to measure uncached input, cache reads, output tokens, cache hit rate, **cache expiry re-billing events**, and bloated tool outputs.
-  - Extracts **first-turn (cold-start) measured `input_tokens`** per session to track median, average, min, max, and daily cold-start trends.
-- **Safe Preset Switching & Before/After Comparison**
-  - Editable presets (`minimal`, `dev`, `web`, `full`) in `~/.config/mierutok/presets.toml`.
-  - Supports `--dry-run` previews, automatic pre-apply backups (`backup-initial` + timestamped), lossless MCP stashing (`mcp-stash.json`), and one-click/one-command restore.
-  - Save named snapshots and compare Before/After changes in terminal, GUI, or self-contained HTML — pairing fixed-cost estimate deltas with **real measured first-turn Before/After stats** split at snapshot timestamps.
+  - Supports **7d / 14d / 30d / All** ranges and visualizes daily **first-turn (cold-start) measured `input_tokens`** with a **fixed-cost baseline overlay**, **snapshot boundary markers**, and **bar hover details**.
+- **Safe Preset Switching & Live Before/After Comparison (Presets & Compare)**
+  - Editable presets (`minimal`, `dev`, `web`, `full`, plus custom presets) in `~/.config/mierutok/presets.toml`.
+  - Supports `--dry-run` previews, automatic pre-apply backups (`backup-initial` + timestamped), lossless MCP stashing (`mcp-stash.json`), and **1-click Undo** / restore.
+  - Compare any two snapshots — or compare a saved snapshot directly against your **current live state (`Live`)** — pairing fixed-cost estimate deltas with **real measured first-turn Before/After stats**.
 - **Privacy-First & Redacted by Default**
   - All config and log analysis runs 100% locally — your files and logs are never uploaded (only an optional GitHub Releases version check is performed, which can be toggled ON/OFF in the status bar).
-  - Usernames in local paths are redacted to `~` / `<user>` by default so screenshots and HTML reports can be shared safely.
+  - Usernames in local paths are redacted to `~` / `<user>` by default across the UI, diagnostic cards (PNG/MD), and HTML reports.
 
 ## Screenshots
 
-| Overview (Dark · JA) | Context Audit (Eager/Lazy · Duplicates) |
+| Overview (Fixed-Cost X-Ray Health Bar) | Context Audit (Expandable · Sortable · Virtualized) |
 |---|---|
 | ![Overview](docs/screenshots/overview-ja.png) | ![Context Audit](docs/screenshots/audit-ja.png) |
 
-| Session Profiler (Cache Hit · Tool Bloat) | Presets & Compare (Dry-Run · Diff) |
+| Diet Simulator (Real-Time Preview · 1-Click Undo) | Session Profiler (Baseline · Snapshot Markers · All) |
 |---|---|
-| ![Session Profiler](docs/screenshots/profiler-ja.png) | ![Presets & Compare](docs/screenshots/presets-compare-ja.png) |
+| ![Diet Simulator](docs/screenshots/diet-simulator-ja.png) | ![Session Profiler](docs/screenshots/profiler-ja.png) |
+
+| Presets & Compare (Dry-Run · Live Diff) | Light Theme (English UI) |
+|---|---|
+| ![Presets & Compare](docs/screenshots/presets-compare-ja.png) | ![Light Theme English UI](docs/screenshots/overview-light-en.png) |
 
 ## Download & Usage
 
-Download `MieruTok-v0.2.0-windows-x64.zip` from [GitHub Releases (Latest)](https://github.com/dekunocode/MieruTok/releases/latest) and extract it to any folder.
+Download `MieruTok-v0.3.0-windows-x64.zip` from [GitHub Releases (Latest)](https://github.com/dekunocode/MieruTok/releases/latest) and extract it to any folder.
 
-- **Desktop App**: Launch `mierutok-gui.exe` to automatically scan your local agent configs and session logs asynchronously.
+- **Desktop App**: Launch `mierutok-gui.exe` to automatically run a 2-stage streaming scan of your local agent configs and session logs.
+- **Keyboard Shortcuts**: `Ctrl+K` Command Palette · `Ctrl+1..5` Switch Tabs · `Ctrl+F` Focus Search · `Ctrl+R` Rescan · `Esc` Dismiss Overlays.
 - **CLI**: Run `mierutok.exe` directly or add its folder to your `PATH`.
 - **In-App Update Checker**: Use the bottom status bar in `mierutok-gui` to click **Check Updates** manually or toggle **Auto-check: ON/OFF** (default ON, once per day). When a newer release is available, a banner links directly to the official GitHub Releases page.
 

@@ -2,6 +2,18 @@
 
 All notable changes to **MieruTok** will be documented in this file.
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **Fixed-Cost X-Ray Health Bar & Prescription Actions (Overview)**: Displays 200k context occupancy, S–D health grade, category breakdown, estimated immediate savings, and monthly fixed-cost estimate, with direct one-click jumps from prescriptions to Audit, Diet Simulator, or Presets.
+- **Interactive Diet Simulator & 1-Click Undo**: Hypothetically toggle plugins, MCP servers, and duplicate/verbose skills to preview real-time token and monthly cost savings, save custom presets, or apply immediately with automatic backup and 1-click Undo.
+- **X-Ray Diagnostic Card Export (PNG / Markdown)**: Export redaction-aware summary cards as PNG images or copy Markdown directly from the Overview tab.
+- **Audit Row Expansion, Column Sorting & Virtualization**: Click any Audit row to inspect full details and open the source file, sort by any column header, and scroll large configurations smoothly via virtualized rendering.
+- **Japanese IME Search & `Ctrl+K` Command Palette**: Full Windows IME composition support for search/inputs, `Ctrl+K` command palette, `Ctrl+1..5` tab shortcuts, `Ctrl+F` search focus, and `Ctrl+R` rescan.
+- **2-Stage Streaming Scan**: Renders fixed-cost audit results immediately while session log profiling completes asynchronously in the background.
+- **Advanced Session Profiler & Live Compare**: Added **All-time (`All`)** range, fixed-cost baseline line, snapshot boundary markers, and bar hover details in Profiler, plus **Current Live (`Live`)** comparison target in Presets & Compare.
+- **First-Run 3-Second Onboarding & Config-Change Watcher**: Added a dismissible 3-step onboarding card on first launch and an automatic banner prompting rescan when local agent configs change externally.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
