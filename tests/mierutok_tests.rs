@@ -720,31 +720,47 @@ fn duplicate_skill_and_long_description_detection_and_prescriptions() {
 #[test]
 fn gui_settings_roundtrip_and_utf8_bom_tolerance() {
     use mierutok::core::settings::{
-        GuiSettings, load_gui_settings, save_gui_settings, settings_file_path,
+        GuiSettings, SavedTab, SavedTheme, load_gui_settings, save_gui_settings,
+        settings_file_path,
     };
 
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path();
 
-    // Missing file returns defaults (auto_check_updates = true)
+    // Missing file returns defaults
     let def = load_gui_settings(state_dir);
     assert!(def.auto_check_updates);
     assert_eq!(def.last_update_check_epoch, 0);
+    assert_eq!(def.lang, Lang::Ja);
+    assert_eq!(def.theme, SavedTheme::Dark);
+    assert!(def.redact);
+    assert_eq!(def.active_tab, SavedTab::Overview);
+    assert_eq!(def.days, 14);
 
-    // Save & reload
+    // Save & reload all GUI preferences
     let custom = GuiSettings {
         auto_check_updates: false,
         last_update_check_epoch: 1_798_500_000,
+        lang: Lang::En,
+        theme: SavedTheme::Light,
+        redact: false,
+        active_tab: SavedTab::Profiler,
+        days: 30,
     };
     save_gui_settings(state_dir, &custom).unwrap();
     assert_eq!(load_gui_settings(state_dir), custom);
 
-    // UTF-8 BOM tolerant loading + serde(default) for missing fields
+    // UTF-8 BOM tolerant loading + serde(default) for legacy partial settings.json
     let bom_json = "\u{feff}{\"last_update_check_epoch\": 42}";
     fs::write(settings_file_path(state_dir), bom_json).unwrap();
     let loaded = load_gui_settings(state_dir);
     assert!(loaded.auto_check_updates);
     assert_eq!(loaded.last_update_check_epoch, 42);
+    assert_eq!(loaded.lang, Lang::Ja);
+    assert_eq!(loaded.theme, SavedTheme::Dark);
+    assert!(loaded.redact);
+    assert_eq!(loaded.active_tab, SavedTab::Overview);
+    assert_eq!(loaded.days, 14);
 }
 
 #[test]
@@ -943,4 +959,158 @@ fn legacy_v010_snapshot_json_deserializes_with_defaults() {
     assert!(snap.profile.recent_sessions.is_empty());
     assert_eq!(snap.profile.by_day[0].first_turn_stats.count, 0);
     assert!(snap.profile.worst_sessions[0].first_turn_input_tokens.is_none());
+}
+
+#[test]
+fn health_xray_evaluates_grades_segments_savable_and_cost_basis() {
+    use mierutok::core::health::{HealthGrade, evaluate_health};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+
+    // Heavy rule (~1,000 tok) + heavy eager MCP (~2,000 tok) + long-desc skill
+    write_text(&gemini_dir.join("GEMINI.md"), &"Rule line.\n".repeat(400));
+    write_text(
+        &gemini_dir.join("config/mcp_config.json"),
+        r#"{"mcpServers":{"heavy-mcp":{"command":"x","eager":true}}}"#,
+    );
+    write_text(
+        &gemini_dir.join("antigravity/mcp/heavy-mcp/tool.json"),
+        &format!(r#"{{"name":"tool","desc":"{}"}}"#, "a".repeat(8_000)),
+    );
+    let long_desc = "Detailed guidance for complex workflows. ".repeat(18);
+    write_text(
+        &gemini_dir.join("config/skills/verbose/SKILL.md"),
+        &format!("---\nname: verbose\ndescription: >-\n  {long_desc}\n---\nBody\n"),
+    );
+
+    let cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: None,
+        claude_dir: None,
+        state_dir: None,
+        redact: true,
+        days: 14,
+    };
+    let audit = run_audit(&cfg);
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap();
+    let profile = run_profile_at(&cfg, now);
+
+    let h_ja = evaluate_health(&audit, &profile, Lang::Ja);
+    assert_eq!(h_ja.segments.total(), audit.total_estimated_tokens);
+    assert!(h_ja.segments.rules_tokens > 0);
+    assert!(h_ja.segments.skills_tokens > 0);
+    assert!(h_ja.segments.eager_mcp_tokens > 0);
+    assert!(matches!(h_ja.grade, HealthGrade::A | HealthGrade::B));
+    assert!(h_ja.savable_tokens > 0 && h_ja.savable_tokens <= audit.total_estimated_tokens);
+    assert!(h_ja.cost.monthly_usd > 0.0 && h_ja.cost.monthly_jpy > 0.0);
+    assert!(h_ja.cost_basis_note.contains("算出前提"));
+
+    let h_en = evaluate_health(&audit, &profile, Lang::En);
+    assert_eq!(h_en.grade, h_ja.grade);
+    assert!(h_en.cost_basis_note.contains("Basis:"));
+}
+
+#[test]
+fn project_report_instant_lang_and_redact_matches_full_scan() {
+    use mierutok::core::{build_combined_report, project_report};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let gemini_dir = root.join(".gemini");
+    let codex_dir = root.join(".codex");
+    write_text(&gemini_dir.join("GEMINI.md"), &"Rule line.\n".repeat(400));
+    fs::create_dir_all(&codex_dir).unwrap();
+    // Invalid UTF-8 bytes trigger a genuine fs::read_to_string warning containing the file path
+    fs::write(codex_dir.join("config.toml"), [0xffu8, 0xfe, 0x00]).unwrap();
+
+    let raw_cfg = ScanConfig {
+        home_dir: Some(root.to_path_buf()),
+        gemini_dir: Some(gemini_dir.clone()),
+        agents_dir: None,
+        orca_sessions_dir: None,
+        codex_dir: Some(codex_dir),
+        claude_dir: None,
+        state_dir: None,
+        redact: false,
+        days: 14,
+    };
+    let raw = build_combined_report(&raw_cfg, Lang::Ja);
+    assert!(!raw.redacted);
+    assert!(raw.audit.items.iter().all(|i| !i.path.starts_with("~/")));
+    assert!(!raw.audit.warnings.is_empty());
+
+    // Instant projection: redact=true + Lang::En
+    let projected_en = project_report(&raw, Some(root), true, Lang::En);
+    assert!(projected_en.redacted);
+    assert!(projected_en.audit.items.iter().all(|i| i.path.starts_with("~/")));
+    assert!(
+        projected_en
+            .audit
+            .warnings
+            .iter()
+            .all(|w| w.contains("~/"))
+    );
+    let rx_rule = projected_en
+        .prescriptions
+        .iter()
+        .find(|p| p.category == "rules")
+        .expect("expected heavy rule prescription in EN");
+    assert!(rx_rule.title.contains("Heavy always-on rule"));
+    assert_eq!(rx_rule.target_path.as_deref(), Some("~/.gemini/GEMINI.md"));
+    assert!(rx_rule.cli_command.is_some());
+
+    // Instant toggle back to redact=false + Lang::Ja
+    let projected_ja_raw = project_report(&raw, Some(root), false, Lang::Ja);
+    assert!(!projected_ja_raw.redacted);
+    assert!(projected_ja_raw.audit.items.iter().all(|i| !i.path.starts_with("~/")));
+    let rx_rule_ja = projected_ja_raw
+        .prescriptions
+        .iter()
+        .find(|p| p.category == "rules")
+        .expect("expected heavy rule prescription in JA");
+    assert!(rx_rule_ja.title.contains("重い常駐ルール"));
+}
+
+#[test]
+fn ordered_preset_names_includes_custom_presets_after_builtins() {
+    use mierutok::core::preset::{load_presets, ordered_preset_names, presets_file_path};
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path();
+    init_presets(state_dir).unwrap();
+
+    // Append custom user presets to presets.toml
+    let path = presets_file_path(state_dir);
+    let mut content = fs::read_to_string(&path).unwrap();
+    content.push_str(
+        r#"
+[presets.zebra-custom]
+description = "Custom Zebra workflow"
+plugins = ["local-fast-ops"]
+mcps = ["fastsh"]
+
+[presets.alpha-custom]
+description = "Custom Alpha workflow"
+plugins = ["local-fast-ops", "gemini-api"]
+mcps = ["fastsh"]
+"#,
+    );
+    fs::write(&path, content).unwrap();
+
+    let loaded = load_presets(state_dir).unwrap();
+    let ordered = ordered_preset_names(&loaded);
+    let names: Vec<&str> = ordered.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["minimal", "dev", "web", "full", "alpha-custom", "zebra-custom"]
+    );
+    assert!(!ordered[0].1);
+    assert!(!ordered[3].1);
+    assert!(ordered[4].1);
+    assert!(ordered[5].1);
 }

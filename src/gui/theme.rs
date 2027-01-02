@@ -39,6 +39,8 @@ pub struct Theme {
     pub warning_bg: Hsla,
     pub danger: Hsla,
     pub danger_bg: Hsla,
+    pub purple: Hsla,
+    pub purple_bg: Hsla,
     pub overlay_bg: Hsla,
     pub track_bg: Hsla,
 }
@@ -74,6 +76,8 @@ impl Theme {
             warning_bg: rgba(0xf0883e26).into(),
             danger: rgb(0xf85149).into(),
             danger_bg: rgba(0xf8514926).into(),
+            purple: rgb(0xa371f7).into(),
+            purple_bg: rgba(0xa371f726).into(),
             overlay_bg: rgba(0x05080ecc).into(),
             track_bg: rgb(0x21262d).into(),
         }
@@ -102,6 +106,8 @@ impl Theme {
             warning_bg: rgba(0xc2410c1c).into(),
             danger: rgb(0xcf222e).into(),
             danger_bg: rgba(0xcf222e1c).into(),
+            purple: rgb(0x7c3aed).into(),
+            purple_bg: rgba(0x7c3aed1c).into(),
             overlay_bg: rgba(0x0f172a8c).into(),
             track_bg: rgb(0xe2e8f0).into(),
         }

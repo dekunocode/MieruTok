@@ -65,6 +65,15 @@ impl SearchInput {
         }
     }
 
+    pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        let next = value.into();
+        if self.value != next {
+            self.value = next;
+            cx.emit(SearchInputEvent::Changed);
+            cx.notify();
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;

@@ -2,15 +2,25 @@ use crate::gui::search_input::{SearchInput, SearchInputEvent};
 use crate::gui::tabs;
 use crate::gui::theme::{Theme, ThemeMode};
 use chrono::{DateTime, Utc};
-use gpui::{App, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    App, ClipboardItem, Context, Entity, FontWeight, SharedString, Window, div, prelude::*, px,
+};
 use mierutok::core::compare::compare_snapshots_with_sessions;
-use mierutok::core::models::{AgentKind, CombinedReport, CompareReport, CostCategory, Lang, PresetPlan};
-use mierutok::core::preset::{PresetsFile, apply_preset, list_backups, load_presets, plan_preset, restore_backup};
+use mierutok::core::models::{
+    AgentKind, CombinedReport, CompareReport, CostCategory, Lang, PresetPlan,
+};
+use mierutok::core::prescribe::generate_prescriptions;
+use mierutok::core::preset::{
+    PresetsFile, apply_preset, list_backups, load_presets, ordered_preset_names, plan_preset,
+    restore_backup,
+};
 use mierutok::core::profile::collect_session_first_turns;
 use mierutok::core::redact::redact_path;
-use mierutok::core::settings::{GuiSettings, load_gui_settings, save_gui_settings};
+use mierutok::core::settings::{
+    GuiSettings, SavedTab, SavedTheme, load_gui_settings, save_gui_settings,
+};
 use mierutok::core::snapshot::{SnapshotMeta, list_snapshots, load_snapshot, save_snapshot};
-use mierutok::core::{ScanConfig, build_combined_report, default_state_dir};
+use mierutok::core::{ScanConfig, build_combined_report, default_state_dir, project_report};
 use mierutok::render::html;
 use mierutok::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateError, UpdateInfo, current_epoch_secs,
@@ -27,6 +37,46 @@ pub enum ActiveTab {
     PresetsCompare,
 }
 
+impl From<SavedTab> for ActiveTab {
+    fn from(value: SavedTab) -> Self {
+        match value {
+            SavedTab::Overview => Self::Overview,
+            SavedTab::Audit => Self::Audit,
+            SavedTab::Profiler => Self::Profiler,
+            SavedTab::PresetsCompare => Self::PresetsCompare,
+        }
+    }
+}
+
+impl From<ActiveTab> for SavedTab {
+    fn from(value: ActiveTab) -> Self {
+        match value {
+            ActiveTab::Overview => Self::Overview,
+            ActiveTab::Audit => Self::Audit,
+            ActiveTab::Profiler => Self::Profiler,
+            ActiveTab::PresetsCompare => Self::PresetsCompare,
+        }
+    }
+}
+
+impl From<SavedTheme> for ThemeMode {
+    fn from(value: SavedTheme) -> Self {
+        match value {
+            SavedTheme::Dark => Self::Dark,
+            SavedTheme::Light => Self::Light,
+        }
+    }
+}
+
+impl From<ThemeMode> for SavedTheme {
+    fn from(value: ThemeMode) -> Self {
+        match value {
+            ThemeMode::Dark => Self::Dark,
+            ThemeMode::Light => Self::Light,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     ApplyPreset {
@@ -41,13 +91,25 @@ pub enum ConfirmAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct ToastUndoAction {
+    pub label: String,
+    pub backup_name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ToastMessage {
     pub text: String,
     pub is_error: bool,
+    pub undo: Option<ToastUndoAction>,
+}
+
+struct ConfirmedActionOutcome {
+    message: String,
+    undo_backup: Option<String>,
 }
 
 struct ScanBundle {
-    report: CombinedReport,
+    raw_report: CombinedReport,
     presets: PresetsFile,
     snapshots: Vec<SnapshotMeta>,
     backups: Vec<String>,
@@ -65,6 +127,7 @@ pub struct MieruTokView {
     pub theme: Theme,
     pub redact: bool,
     pub days: u32,
+    pub home_dir: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub settings: GuiSettings,
 
@@ -79,6 +142,7 @@ pub struct MieruTokView {
     pub update_status: Option<String>,
 
     // Loaded domain data
+    raw_report: Option<CombinedReport>,
     pub report: Option<CombinedReport>,
     pub presets: PresetsFile,
     pub selected_preset: String,
@@ -92,13 +156,14 @@ pub struct MieruTokView {
     pub compare_report: Option<CompareReport>,
     pub last_exported_html: Option<PathBuf>,
 
-    // Audit filters
+    // Audit & Overview UI state
     pub search_input: Entity<SearchInput>,
     pub snapshot_name_input: Entity<SearchInput>,
     pub filter_agent: Option<AgentKind>,
     pub filter_category: Option<CostCategory>,
     pub show_disabled: bool,
     pub issues_only: bool,
+    pub show_all_warnings: bool,
 
     // Overlays / feedback
     pub confirm_modal: Option<ConfirmAction>,
@@ -108,22 +173,22 @@ pub struct MieruTokView {
 
 impl MieruTokView {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme_mode = ThemeMode::Dark;
-        let theme = Theme::for_mode(theme_mode);
-        let lang = Lang::Ja;
+        let home_dir = dirs::home_dir();
         let state_dir = std::env::var_os("MIERUTOK_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(default_state_dir);
         let settings = load_gui_settings(&state_dir);
+        let theme_mode: ThemeMode = settings.theme.into();
+        let theme = Theme::for_mode(theme_mode);
+        let lang = settings.lang;
+        let redact = settings.redact;
+        let tab: ActiveTab = settings.active_tab.into();
+        let days = normalize_days(settings.days);
 
-        let search_input = cx.new(|cx| {
-            SearchInput::new(
-                "audit-search-input",
-                "名前・グループ・パスで検索...",
-                theme,
-                cx,
-            )
-        });
+        let (search_ph, snap_ph) = input_placeholders(lang);
+
+        let search_input =
+            cx.new(|cx| SearchInput::new("audit-search-input", search_ph, theme, cx));
         cx.subscribe(&search_input, |_this, _, ev: &SearchInputEvent, cx| {
             if matches!(ev, SearchInputEvent::Changed | SearchInputEvent::Submitted) {
                 cx.notify();
@@ -131,14 +196,8 @@ impl MieruTokView {
         })
         .detach();
 
-        let snapshot_name_input = cx.new(|cx| {
-            SearchInput::new(
-                "snapshot-name-input",
-                "スナップショット名 (任意)",
-                theme,
-                cx,
-            )
-        });
+        let snapshot_name_input =
+            cx.new(|cx| SearchInput::new("snapshot-name-input", snap_ph, theme, cx));
         cx.subscribe(&snapshot_name_input, |this, _, ev: &SearchInputEvent, cx| {
             if matches!(ev, SearchInputEvent::Submitted) {
                 this.save_current_snapshot(cx);
@@ -149,12 +208,13 @@ impl MieruTokView {
         .detach();
 
         let mut view = Self {
-            tab: ActiveTab::Overview,
+            tab,
             lang,
             theme_mode,
             theme,
-            redact: true,
-            days: 14,
+            redact,
+            days,
+            home_dir,
             state_dir,
             settings,
             is_loading: false,
@@ -163,6 +223,7 @@ impl MieruTokView {
             is_checking_updates: false,
             available_update: None,
             update_status: None,
+            raw_report: None,
             report: None,
             presets: PresetsFile::built_in(),
             selected_preset: "minimal".to_string(),
@@ -181,6 +242,7 @@ impl MieruTokView {
             filter_category: None,
             show_disabled: false,
             issues_only: false,
+            show_all_warnings: false,
             confirm_modal: None,
             toast: None,
             toast_seq: 0,
@@ -188,6 +250,29 @@ impl MieruTokView {
         view.start_scan(cx);
         view.maybe_auto_check_updates(cx);
         view
+    }
+
+    fn persist_settings(&mut self) {
+        self.settings.lang = self.lang;
+        self.settings.theme = self.theme_mode.into();
+        self.settings.redact = self.redact;
+        self.settings.active_tab = self.tab.into();
+        self.settings.days = self.days;
+        let _ = save_gui_settings(&self.state_dir, &self.settings);
+    }
+
+    fn rebuild_projected_report(&mut self) {
+        self.report = self.raw_report.as_ref().map(|raw| {
+            project_report(raw, self.home_dir.as_deref(), self.redact, self.lang)
+        });
+    }
+
+    pub fn set_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.persist_settings();
+            cx.notify();
+        }
     }
 
     pub fn maybe_auto_check_updates(&mut self, cx: &mut Context<Self>) {
@@ -342,6 +427,12 @@ impl MieruTokView {
         cfg
     }
 
+    fn make_raw_scan_config(&self) -> ScanConfig {
+        let mut cfg = ScanConfig::detect(self.days, false);
+        cfg.state_dir = Some(self.state_dir.clone());
+        cfg
+    }
+
     pub fn start_scan(&mut self, cx: &mut Context<Self>) {
         if self.is_loading {
             return;
@@ -349,7 +440,9 @@ impl MieruTokView {
         self.is_loading = true;
         cx.notify();
 
-        let cfg = self.make_scan_config();
+        // Always scan unredacted into memory so toggling redact or language updates
+        // instantaneously without re-parsing session logs.
+        let cfg = self.make_raw_scan_config();
         let lang = self.lang;
         let state_dir = self.state_dir.clone();
         let selected_preset = self.selected_preset.clone();
@@ -360,11 +453,20 @@ impl MieruTokView {
         let _ = std::thread::Builder::new()
             .name("mierutok-scan".into())
             .spawn(move || {
-                let report = build_combined_report(&cfg, lang);
+                let raw_report = build_combined_report(&cfg, lang);
                 let presets = load_presets(&state_dir).unwrap_or_else(|_| PresetsFile::built_in());
                 let snapshots = list_snapshots(&state_dir);
                 let backups = list_backups(&state_dir);
-                let preset_plan = plan_preset(&cfg, &state_dir, &selected_preset).ok();
+                let effective_preset = if presets.presets.contains_key(&selected_preset) {
+                    selected_preset
+                } else {
+                    ordered_preset_names(&presets)
+                        .into_iter()
+                        .next()
+                        .map(|(n, _)| n)
+                        .unwrap_or_else(|| "minimal".to_string())
+                };
+                let preset_plan = plan_preset(&cfg, &state_dir, &effective_preset).ok();
                 let session_first_turns = collect_session_first_turns(&cfg);
 
                 let (before_label, after_label) =
@@ -384,7 +486,7 @@ impl MieruTokView {
                 };
 
                 let _ = tx.send_blocking(ScanBundle {
-                    report,
+                    raw_report,
                     presets,
                     snapshots,
                     backups,
@@ -400,8 +502,15 @@ impl MieruTokView {
             if let Ok(bundle) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
                     view.is_loading = false;
-                    view.report = Some(bundle.report);
+                    view.raw_report = Some(bundle.raw_report);
+                    view.rebuild_projected_report();
                     view.presets = bundle.presets;
+                    if !view.presets.presets.contains_key(&view.selected_preset)
+                        && let Some((first_name, _)) =
+                            ordered_preset_names(&view.presets).into_iter().next()
+                    {
+                        view.selected_preset = first_name;
+                    }
                     view.snapshots = bundle.snapshots;
                     view.backups = bundle.backups;
                     if view.selected_backup.is_none()
@@ -513,7 +622,7 @@ impl MieruTokView {
         let cfg = self.make_scan_config();
         let state_dir = self.state_dir.clone();
         let lang = self.lang;
-        let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
+        let (tx, rx) = async_channel::bounded::<Result<ConfirmedActionOutcome, String>>(1);
 
         let _ = std::thread::Builder::new()
             .name("mierutok-apply".into())
@@ -521,8 +630,9 @@ impl MieruTokView {
                 let res = match action {
                     ConfirmAction::ApplyPreset { preset_name, .. } => {
                         apply_preset(&cfg, &state_dir, &preset_name, false).map(|r| {
+                            let undo_backup = r.backup_name.clone();
                             let bname = r.backup_name.unwrap_or_default();
-                            if lang == Lang::Ja {
+                            let message = if lang == Lang::Ja {
                                 format!(
                                     "プリセット '{preset_name}' を適用しました（{}件変更 / バックアップ: {bname}）",
                                     r.applied_changes
@@ -532,19 +642,82 @@ impl MieruTokView {
                                     "Applied preset '{preset_name}' ({} changes / backup: {bname})",
                                     r.applied_changes
                                 )
+                            };
+                            ConfirmedActionOutcome {
+                                message,
+                                undo_backup,
                             }
                         })
                     }
                     ConfirmAction::RestoreBackup { backup_name } => {
                         restore_backup(&cfg, &state_dir, Some(&backup_name)).map(|restored| {
-                            if lang == Lang::Ja {
+                            let message = if lang == Lang::Ja {
                                 format!("バックアップ '{restored}' から設定を復元しました")
                             } else {
                                 format!("Restored configuration from '{restored}'")
+                            };
+                            ConfirmedActionOutcome {
+                                message,
+                                undo_backup: None,
                             }
                         })
                     }
                 };
+                let _ = tx.send_blocking(res);
+            });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.is_busy_action = false;
+                    match res {
+                        Ok(outcome) => {
+                            if let Some(bname) = outcome.undo_backup {
+                                view.set_undo_toast(outcome.message, bname, cx);
+                            } else {
+                                view.set_toast(outcome.message, false, cx);
+                            }
+                            view.start_scan(cx);
+                        }
+                        Err(err) => {
+                            view.set_toast(err, true, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            } else {
+                let _ = this.update(cx, |view, cx| {
+                    view.is_busy_action = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn undo_preset_apply(&mut self, backup_name: String, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() || self.is_busy_action {
+            return;
+        }
+        self.is_busy_action = true;
+        self.toast = None;
+        cx.notify();
+
+        let cfg = self.make_scan_config();
+        let state_dir = self.state_dir.clone();
+        let lang = self.lang;
+        let (tx, rx) = async_channel::bounded::<Result<String, String>>(1);
+
+        let _ = std::thread::Builder::new()
+            .name("mierutok-undo".into())
+            .spawn(move || {
+                let res = restore_backup(&cfg, &state_dir, Some(&backup_name)).map(|restored| {
+                    if lang == Lang::Ja {
+                        format!("直前のプリセット適用を取り消しました（復元: {restored}）")
+                    } else {
+                        format!("Reverted preset change (restored: {restored})")
+                    }
+                });
                 let _ = tx.send_blocking(res);
             });
 
@@ -571,6 +744,109 @@ impl MieruTokView {
             }
         })
         .detach();
+    }
+
+    pub fn jump_to_preset_dry_run(&mut self, preset_name: String, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.set_tab(ActiveTab::PresetsCompare, cx);
+        self.select_preset_dry_run(preset_name, cx);
+    }
+
+    pub fn jump_to_audit_filter(
+        &mut self,
+        category: Option<CostCategory>,
+        query: Option<String>,
+        issues_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.filter_agent = None;
+        self.filter_category = category;
+        self.issues_only = issues_only;
+        if let Some(q) = query {
+            self.search_input.update(cx, |i, cx| i.set_text(q, cx));
+        } else {
+            self.search_input.update(cx, |i, cx| i.clear(cx));
+        }
+        self.set_tab(ActiveTab::Audit, cx);
+    }
+
+    pub fn jump_to_profiler(&mut self, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        self.set_tab(ActiveTab::Profiler, cx);
+    }
+
+    pub fn open_target_path(
+        &mut self,
+        prescription_id: Option<&str>,
+        display_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        let resolved = self.resolve_real_path(prescription_id, display_path);
+        let target = PathBuf::from(&resolved);
+        if !target.exists() {
+            let msg = if self.lang == Lang::Ja {
+                format!("対象パスが見つかりませんでした: {display_path}")
+            } else {
+                format!("Target path not found: {display_path}")
+            };
+            self.set_toast(msg, true, cx);
+            return;
+        }
+        open_path_async(target);
+        let shown = redact_path(Path::new(&resolved), self.home_dir.as_deref(), self.redact);
+        let msg = if self.lang == Lang::Ja {
+            format!("開きました: {shown}")
+        } else {
+            format!("Opened: {shown}")
+        };
+        self.set_toast(msg, false, cx);
+    }
+
+    fn resolve_real_path(&self, prescription_id: Option<&str>, display_path: &str) -> String {
+        if let (Some(pid), Some(raw)) = (prescription_id, &self.raw_report) {
+            let raw_rxs = generate_prescriptions(&raw.audit, &raw.profile, self.lang);
+            if let Some(found) = raw_rxs
+                .into_iter()
+                .find(|p| p.id == pid)
+                .and_then(|p| p.target_path)
+            {
+                return found;
+            }
+        }
+        if let Some(rest) = display_path.strip_prefix("~/")
+            && let Some(home) = &self.home_dir
+        {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+        display_path.to_string()
+    }
+
+    pub fn copy_command_to_clipboard(&mut self, command: String, cx: &mut Context<Self>) {
+        if self.is_modal_blocking() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+        let msg = if self.lang == Lang::Ja {
+            format!("コマンドをコピーしました: {command}")
+        } else {
+            format!("Copied command: {command}")
+        };
+        self.set_toast(msg, false, cx);
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast = None;
+        cx.notify();
     }
 
     pub fn save_current_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -753,14 +1029,14 @@ impl MieruTokView {
             Lang::Ja => Lang::En,
             Lang::En => Lang::Ja,
         };
-        let (s_ph, snap_ph) = match self.lang {
-            Lang::Ja => ("名前・グループ・パスで検索...", "スナップショット名 (任意)"),
-            Lang::En => ("Filter by name, group, or path...", "Snapshot label (optional)"),
-        };
-        self.search_input.update(cx, |i, cx| i.set_placeholder(s_ph, cx));
+        let (s_ph, snap_ph) = input_placeholders(self.lang);
+        self.search_input
+            .update(cx, |i, cx| i.set_placeholder(s_ph, cx));
         self.snapshot_name_input
             .update(cx, |i, cx| i.set_placeholder(snap_ph, cx));
-        self.start_scan(cx);
+        self.persist_settings();
+        self.rebuild_projected_report();
+        cx.notify();
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -768,30 +1044,64 @@ impl MieruTokView {
         self.theme = Theme::for_mode(self.theme_mode);
         let t = self.theme;
         self.search_input.update(cx, |i, cx| i.set_theme(t, cx));
-        self.snapshot_name_input.update(cx, |i, cx| i.set_theme(t, cx));
+        self.snapshot_name_input
+            .update(cx, |i, cx| i.set_theme(t, cx));
+        self.persist_settings();
         cx.notify();
     }
 
     pub fn toggle_redact(&mut self, cx: &mut Context<Self>) {
         self.redact = !self.redact;
-        self.start_scan(cx);
+        self.persist_settings();
+        self.rebuild_projected_report();
+        cx.notify();
     }
 
     pub fn set_days(&mut self, days: u32, cx: &mut Context<Self>) {
         if self.days != days {
             self.days = days;
+            self.persist_settings();
             self.start_scan(cx);
         }
     }
 
     fn set_toast(&mut self, text: String, is_error: bool, cx: &mut Context<Self>) {
+        self.show_toast(
+            ToastMessage {
+                text,
+                is_error,
+                undo: None,
+            },
+            4,
+            cx,
+        );
+    }
+
+    fn set_undo_toast(&mut self, text: String, backup_name: String, cx: &mut Context<Self>) {
+        let label = if self.lang == Lang::Ja {
+            "元に戻す (Undo)".to_string()
+        } else {
+            "Undo".to_string()
+        };
+        self.show_toast(
+            ToastMessage {
+                text,
+                is_error: false,
+                undo: Some(ToastUndoAction { label, backup_name }),
+            },
+            12,
+            cx,
+        );
+    }
+
+    fn show_toast(&mut self, toast: ToastMessage, ttl_secs: u64, cx: &mut Context<Self>) {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
-        self.toast = Some(ToastMessage { text, is_error });
+        self.toast = Some(toast);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_secs(4))
+                .timer(std::time::Duration::from_secs(ttl_secs))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.toast_seq == seq {
@@ -909,8 +1219,7 @@ impl MieruTokView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.is_modal_blocking() {
-                                    this.tab = tab_id;
-                                    cx.notify();
+                                    this.set_tab(tab_id, cx);
                                 }
                             }))
                             .child(label)
@@ -1376,20 +1685,75 @@ impl Render for MieruTokView {
                 el.child(self.render_update_banner(&info, cx))
             })
             .when_some(self.toast.clone(), |el, toast| {
+                let fg = if toast.is_error { t.danger } else { t.success };
+                let bg = if toast.is_error {
+                    t.danger_bg
+                } else {
+                    t.success_bg
+                };
                 el.child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
                         .px(px(18.0))
                         .py(px(8.0))
-                        .bg(if toast.is_error {
-                            t.danger_bg
-                        } else {
-                            t.success_bg
-                        })
+                        .bg(bg)
                         .border_b_1()
-                        .border_color(if toast.is_error { t.danger } else { t.success })
-                        .text_size(px(12.0))
-                        .text_color(if toast.is_error { t.danger } else { t.success })
-                        .child(toast.text),
+                        .border_color(fg)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(toast.text),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_shrink_0()
+                                .when_some(toast.undo, |row, undo| {
+                                    let bname = undo.backup_name.clone();
+                                    row.child(
+                                        div()
+                                            .id("btn-toast-undo")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.accent)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.accent_text)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.undo_preset_apply(bname.clone(), cx);
+                                            }))
+                                            .child(undo.label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("btn-toast-dismiss")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(fg)
+                                        .hover(|s| s.bg(t.card_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dismiss_toast(cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
                 )
             })
             .child(
@@ -1438,19 +1802,46 @@ fn pick_default_compare_pair(
     (None, None)
 }
 
+fn input_placeholders(lang: Lang) -> (&'static str, &'static str) {
+    match lang {
+        Lang::Ja => ("名前・グループ・パスで検索...", "スナップショット名 (任意)"),
+        Lang::En => ("Filter by name, group, or path...", "Snapshot label (optional)"),
+    }
+}
+
+fn normalize_days(days: u32) -> u32 {
+    match days {
+        7 | 14 | 30 => days,
+        _ => 14,
+    }
+}
+
 fn open_path_in_browser(path: &Path) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(path).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = Command::new("xdg-open").arg(path).spawn();
-    }
+    open_path_async(path.to_path_buf());
+}
+
+/// Launches the OS default handler for a file/folder on a background thread so
+/// Windows shell/COM message loops never re-enter GPUI's UI thread (`0xc0000409`).
+fn open_path_async(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("mierutok-open-path".into())
+        .spawn(move || {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = Command::new("cmd")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/C", "start", "", &path.to_string_lossy()])
+                    .spawn();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("open").arg(&path).spawn();
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let _ = Command::new("xdg-open").arg(&path).spawn();
+            }
+        });
 }

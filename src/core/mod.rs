@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod compare;
+pub mod health;
 pub mod models;
 pub mod prescribe;
 pub mod preset;
@@ -13,8 +14,9 @@ use crate::core::audit::run_audit;
 use crate::core::models::{CombinedReport, Lang};
 use crate::core::prescribe::generate_prescriptions;
 use crate::core::profile::run_profile;
+use crate::core::redact::{redact_path, redact_text};
 use chrono::Utc;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Configuration for scanning local agent configs and session logs.
@@ -101,4 +103,42 @@ pub fn build_combined_report(cfg: &ScanConfig, lang: Lang) -> CombinedReport {
         prescriptions,
         total_elapsed_ms: start.elapsed().as_millis() as u64,
     }
+}
+
+/// Projects an unredacted `CombinedReport` into the requested `redact` and `lang` view
+/// in memory without re-scanning config files or re-parsing session logs.
+pub fn project_report(
+    raw: &CombinedReport,
+    home_dir: Option<&Path>,
+    redact: bool,
+    lang: Lang,
+) -> CombinedReport {
+    let mut projected = raw.clone();
+    projected.redacted = redact;
+
+    if redact {
+        for item in &mut projected.audit.items {
+            item.path = redact_path(Path::new(&item.path), home_dir, true);
+        }
+        for dup in &mut projected.audit.duplicate_skills {
+            for entry in &mut dup.entries {
+                entry.path = redact_path(Path::new(&entry.path), home_dir, true);
+            }
+        }
+        for long_sk in &mut projected.audit.long_description_skills {
+            long_sk.path = redact_path(Path::new(&long_sk.path), home_dir, true);
+        }
+        for warn in &mut projected.audit.warnings {
+            *warn = redact_text(warn, home_dir, true);
+        }
+        for sess in &mut projected.profile.worst_sessions {
+            sess.path = redact_path(Path::new(&sess.path), home_dir, true);
+        }
+        for sess in &mut projected.profile.recent_sessions {
+            sess.path = redact_path(Path::new(&sess.path), home_dir, true);
+        }
+    }
+
+    projected.prescriptions = generate_prescriptions(&projected.audit, &projected.profile, lang);
+    projected
 }

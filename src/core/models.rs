@@ -346,6 +346,14 @@ pub struct Prescription {
     pub detail: String,
     pub estimated_impact_tokens: u64,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

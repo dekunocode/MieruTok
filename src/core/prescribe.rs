@@ -58,6 +58,10 @@ pub fn generate_prescriptions(
             detail,
             estimated_impact_tokens: impact,
             action,
+            target_path: Some(item.path.clone()),
+            suggested_preset: None,
+            filter_query: Some(item.name.clone()),
+            cli_command: Some("mierutok audit --category rule".to_string()),
         });
     }
 
@@ -85,7 +89,7 @@ pub fn generate_prescriptions(
                     fmt_num(profile.totals.turns),
                     fmt_num(impact)
                 ),
-                "常用しない MCP ツールは eager 設定を外して Lazy 化するか、`mierutok preset apply minimal --dry-run` で削減効果を確認してください。".to_string(),
+                "常用しない MCP ツールは eager 設定を外して Lazy 化するか、minimal プリセットの Dry-Run で削減効果を確認してください。".to_string(),
             ),
             Lang::En => (
                 format!("Always-on Eager MCP schema: {} ({}, {})", item.name, item.agent, mode_str),
@@ -96,7 +100,7 @@ pub fn generate_prescriptions(
                     fmt_num(impact),
                     fmt_num(profile.totals.turns)
                 ),
-                "Switch non-essential MCP tools to lazy mode or preview `mierutok preset apply minimal --dry-run`.".to_string(),
+                "Switch non-essential MCP tools to lazy mode or preview the 'minimal' preset Dry-Run.".to_string(),
             ),
         };
         list.push(Prescription {
@@ -107,6 +111,10 @@ pub fn generate_prescriptions(
             detail,
             estimated_impact_tokens: impact,
             action,
+            target_path: Some(item.path.clone()),
+            suggested_preset: Some("minimal".to_string()),
+            filter_query: Some(item.name.clone()),
+            cli_command: Some("mierutok preset apply minimal --dry-run".to_string()),
         });
     }
 
@@ -156,6 +164,11 @@ pub fn generate_prescriptions(
                 "Keep a single registration per skill by archiving or disabling duplicate copies.".to_string(),
             ),
         };
+        let first_dup_path = audit
+            .duplicate_skills
+            .first()
+            .and_then(|d| d.entries.first())
+            .map(|e| e.path.clone());
         list.push(Prescription {
             id: "duplicate-skills".to_string(),
             severity,
@@ -164,6 +177,10 @@ pub fn generate_prescriptions(
             detail,
             estimated_impact_tokens: impact,
             action,
+            target_path: first_dup_path,
+            suggested_preset: None,
+            filter_query: None,
+            cli_command: Some("mierutok audit --category skill".to_string()),
         });
     }
 
@@ -221,6 +238,10 @@ pub fn generate_prescriptions(
                 "Shorten frontmatter description to 1 concise line without editing the skill body to reduce by ~70%.".to_string(),
             ),
         };
+        let first_long_path = audit
+            .long_description_skills
+            .first()
+            .map(|s| s.path.clone());
         list.push(Prescription {
             id: "long-skill-descriptions".to_string(),
             severity,
@@ -229,12 +250,16 @@ pub fn generate_prescriptions(
             detail,
             estimated_impact_tokens: impact,
             action,
+            target_path: first_long_path,
+            suggested_preset: None,
+            filter_query: None,
+            cli_command: Some("mierutok audit --category skill".to_string()),
         });
     }
 
     // 3. Unused Skills / Plugins (grouped by plugin/source)
     if profile.totals.turns > 0 {
-        let mut unused_by_group: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        let mut unused_by_group: BTreeMap<String, (usize, u64, Option<String>)> = BTreeMap::new();
         for item in audit
             .items
             .iter()
@@ -250,20 +275,25 @@ pub fn generate_prescriptions(
             let is_used = profile.used_skills.contains(&key_lower)
                 || (!dir_key.is_empty() && profile.used_skills.contains(&dir_key));
             if !is_used {
-                let e = unused_by_group.entry(item.group.clone()).or_default();
+                let e = unused_by_group
+                    .entry(item.group.clone())
+                    .or_insert_with(|| (0, 0, None));
                 e.0 += 1;
                 e.1 += item.estimated_tokens;
+                if e.2.is_none() {
+                    e.2 = Some(item.path.clone());
+                }
             }
         }
 
-        let mut unused_vec: Vec<(String, usize, u64)> = unused_by_group
+        let mut unused_vec: Vec<(String, usize, u64, Option<String>)> = unused_by_group
             .into_iter()
-            .map(|(g, (cnt, tok))| (g, cnt, tok))
-            .filter(|(_, cnt, tok)| *cnt >= 2 && *tok >= 200)
+            .map(|(g, (cnt, tok, sample_path))| (g, cnt, tok, sample_path))
+            .filter(|(_, cnt, tok, _)| *cnt >= 2 && *tok >= 200)
             .collect();
         unused_vec.sort_by_key(|item| std::cmp::Reverse(item.2));
 
-        for (group, cnt, tok) in unused_vec.into_iter().take(3) {
+        for (group, cnt, tok, sample_path) in unused_vec.into_iter().take(3) {
             let impact = tok.saturating_mul(observed_turns);
             let severity = if tok >= 1_500 {
                 Severity::High
@@ -282,7 +312,7 @@ pub fn generate_prescriptions(
                         fmt_num(impact)
                     ),
                     if is_plugin {
-                        "不要なプラグインを無効化すると毎ターン固定費を削減できます。`mierutok preset apply dev --dry-run` で事前確認してください。".to_string()
+                        "不要なプラグインを無効化すると毎ターン固定費を削減できます。dev プリセットの Dry-Run で事前確認してください。".to_string()
                     } else {
                         "使わないスキルを別フォルダへ退避すると毎ターン固定費を削減できます。".to_string()
                     },
@@ -297,7 +327,7 @@ pub fn generate_prescriptions(
                         fmt_num(impact)
                     ),
                     if is_plugin {
-                        "Disable unused plugins to cut per-turn overhead; preview with `mierutok preset apply dev --dry-run`.".to_string()
+                        "Disable unused plugins to cut per-turn overhead; preview the 'dev' preset Dry-Run.".to_string()
                     } else {
                         "Archive inactive skills outside the active skills directory to reduce per-turn catalog size.".to_string()
                     },
@@ -311,6 +341,18 @@ pub fn generate_prescriptions(
                 detail,
                 estimated_impact_tokens: impact,
                 action,
+                target_path: sample_path,
+                suggested_preset: if is_plugin {
+                    Some("dev".to_string())
+                } else {
+                    None
+                },
+                filter_query: Some(group),
+                cli_command: if is_plugin {
+                    Some("mierutok preset apply dev --dry-run".to_string())
+                } else {
+                    Some("mierutok audit --category skill".to_string())
+                },
             });
         }
     }
@@ -363,6 +405,10 @@ pub fn generate_prescriptions(
             detail,
             estimated_impact_tokens: profile.total_recharged_tokens,
             action,
+            target_path: None,
+            suggested_preset: None,
+            filter_query: None,
+            cli_command: Some("mierutok profile".to_string()),
         });
     }
 
@@ -410,6 +456,10 @@ pub fn generate_prescriptions(
             detail,
             estimated_impact_tokens: est_tokens,
             action,
+            target_path: None,
+            suggested_preset: None,
+            filter_query: None,
+            cli_command: Some("mierutok profile".to_string()),
         });
     }
 

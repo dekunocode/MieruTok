@@ -92,6 +92,26 @@ impl PresetsFile {
     }
 }
 
+pub const BUILTIN_PRESET_ORDER: &[&str] = &["minimal", "dev", "web", "full"];
+
+/// Returns all presets in display order: built-in presets first, followed by custom
+/// user-defined presets from `presets.toml` sorted alphabetically.
+/// The boolean flag is `true` for user-defined custom presets.
+pub fn ordered_preset_names(presets: &PresetsFile) -> Vec<(String, bool)> {
+    let mut out = Vec::with_capacity(presets.presets.len());
+    for &name in BUILTIN_PRESET_ORDER {
+        if presets.presets.contains_key(name) {
+            out.push((name.to_string(), false));
+        }
+    }
+    for name in presets.presets.keys() {
+        if !BUILTIN_PRESET_ORDER.contains(&name.as_str()) {
+            out.push((name.clone(), true));
+        }
+    }
+    out
+}
+
 pub fn presets_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join("presets.toml")
 }
